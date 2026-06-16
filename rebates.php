@@ -5,41 +5,222 @@
 
 get_header();
 
+/* ── Pricing table (from table.xlsx) ─────────────────────────────────── */
+$pricing_table = [
+    1.5 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
+    2.0 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
+    2.5 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
+    3.0 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
+    3.5 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
+    4.0 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
+    5.0 => ['condenser_series'=>'Lennox ML17','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>16500,'monthly_high'=>275.00,'price_low'=>15900,'monthly_low'=>132.50],
+];
+
+/* BTU map: numeric code in model → tons */
+$btu_map = [
+    '18'=>['btuh'=>18000,'tons'=>1.5],
+    '24'=>['btuh'=>24000,'tons'=>2.0],
+    '30'=>['btuh'=>30000,'tons'=>2.5],
+    '36'=>['btuh'=>36000,'tons'=>3.0],
+    '42'=>['btuh'=>42000,'tons'=>3.5],
+    '48'=>['btuh'=>48000,'tons'=>4.0],
+    '60'=>['btuh'=>60000,'tons'=>5.0],
+];
+
+/* Helper: derive tons from model number */
+function rb_tons_from_model($model, $btu_map) {
+    if (preg_match('/[A-Z](\d{2})[A-Z0-9]/i', $model, $m)) {
+        $code = $m[1];
+        if (isset($btu_map[$code])) return $btu_map[$code];
+    }
+    if (preg_match('/(\d{2})/', $model, $m)) {
+        $code = $m[1];
+        if (isset($btu_map[$code])) return $btu_map[$code];
+    }
+    return null;
+}
+
 /* ── Handle form submission ───────────────────────────────────────────── */
 $form_sent = false;
 if (
     isset($_POST['rebates_nonce']) &&
     wp_verify_nonce($_POST['rebates_nonce'], 'rebates_form_nonce') &&
-    isset($_POST['action']) && $_POST['action'] === 'rebates_form_submit'
+    isset($_POST['rb_action']) && $_POST['rb_action'] === 'rebates_form_submit'
 ) {
     $name        = sanitize_text_field($_POST['rebate_name']        ?? '');
     $email       = sanitize_email($_POST['rebate_email']            ?? '');
     $phone       = sanitize_text_field($_POST['rebate_phone']       ?? '');
     $address     = sanitize_text_field($_POST['rebate_address']     ?? '');
     $model       = sanitize_text_field($_POST['rebate_model']       ?? '');
+    $tons_val    = sanitize_text_field($_POST['rebate_tons']        ?? '');
     $description = sanitize_textarea_field($_POST['rebate_description'] ?? '');
     $qualify     = sanitize_text_field($_POST['qualify']            ?? '');
     $issues      = isset($_POST['hvac_issues'])
                    ? array_map('sanitize_text_field', (array)$_POST['hvac_issues'])
                    : [];
 
-    $issues_str  = $issues ? implode("\n  - ", $issues) : 'None selected';
+    /* Derive BTU/tons info — prefer model-based detection, fall back to dropdown */
+    $btu_info  = rb_tons_from_model($model, $btu_map);
+    $tons_num  = $btu_info ? $btu_info['tons'] : floatval($tons_val);
+    /* Normalise 2.0 → 2.0 so array key lookup works for both "2" and "2.0" */
+    $tons_num  = floatval($tons_num);
+
+    /* Look up pricing row */
+    $pricing   = $pricing_table[$tons_num] ?? null;
+    $is_low    = (stripos($qualify, 'not') === false && trim($qualify) !== '');
+
+    $issues_str = $issues ? implode("\n  - ", $issues) : 'None selected';
     $admin_email = get_option('admin_email');
     $subject     = 'New Rebate Request – ' . $name;
 
-    $body  = "NEW REBATE FORM SUBMISSION\n";
-    $body .= str_repeat('=', 40) . "\n\n";
-    $body .= "Name:          {$name}\n";
-    $body .= "Email:         {$email}\n";
-    $body .= "Phone:         {$phone}\n";
-    $body .= "Address:       {$address}\n";
-    $body .= "AC Model No.:  {$model}\n\n";
-    $body .= "HVAC Issues:\n  - {$issues_str}\n\n";
-    $body .= "Description:\n{$description}\n\n";
-    $body .= "Eligibility:   {$qualify}\n";
+    /* ── Build HTML email ── */
+    $price_label   = $is_low ? 'Price After Rebate (Low Income)'  : 'Price After Rebate (High Income)';
+    $price_val     = $is_low ? ($pricing['price_low']   ?? 'N/A') : ($pricing['price_high']   ?? 'N/A');
+    $monthly_val   = $is_low ? ($pricing['monthly_low'] ?? 'N/A') : ($pricing['monthly_high'] ?? 'N/A');
+    $price_fmt     = is_numeric($price_val)   ? '$' . number_format($price_val, 2) : $price_val;
+    $monthly_fmt   = is_numeric($monthly_val) ? '$' . number_format($monthly_val, 2) : $monthly_val;
+
+    $cond_series   = $pricing['condenser_series'] ?? 'N/A';
+    $furn_series   = $pricing['furnace_series']   ?? 'N/A';
+    $coil_val      = $pricing['coil']             ?? 'N/A';
+    $btuh_display  = $btu_info ? number_format($btu_info['btuh']) . ' BTUh' : 'N/A';
+    $tons_display  = $tons_num ? $tons_num . ' Tons' : 'N/A';
+
+    $html_email = '<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background:#f0f2f5;font-family:Arial,sans-serif;">
+<table width="100%" cellpadding="0" cellspacing="0" style="background:#f0f2f5;padding:30px 0;">
+<tr><td align="center">
+<table width="620" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:4px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.12);">
+
+  <!-- Header -->
+  <tr><td style="background:#2d358e;padding:32px 36px 24px;">
+    <table width="100%" cellpadding="0" cellspacing="0">
+      <tr>
+        <td><p style="color:#fff;font-size:22px;font-weight:900;margin:0;letter-spacing:.5px;">Liberty HVAC</p>
+            <p style="color:rgba(255,255,255,.75);font-size:13px;margin:4px 0 0;">Rebate Request — Quote Summary</p></td>
+        <td align="right"><p style="color:#fff;font-size:13px;margin:0;opacity:.8;">Date: ' . date('F j, Y') . '</p>
+            <p style="color:#eb2127;font-size:11px;font-weight:700;letter-spacing:1px;margin:4px 0 0;text-transform:uppercase;">INVOICE</p></td>
+      </tr>
+    </table>
+  </td></tr>
+
+  <!-- Client Info -->
+  <tr><td style="padding:28px 36px 0;">
+    <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 12px;">Client Information</p>
+    <table width="100%" cellpadding="0" cellspacing="0">
+      <tr>
+        <td width="50%" style="vertical-align:top;padding-right:16px;">
+          <p style="margin:0 0 6px;font-size:13px;color:#555;">Name</p>
+          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($name) . '</p>
+          <p style="margin:0 0 6px;font-size:13px;color:#555;">Email</p>
+          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($email) . '</p>
+        </td>
+        <td width="50%" style="vertical-align:top;">
+          <p style="margin:0 0 6px;font-size:13px;color:#555;">Phone</p>
+          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($phone) . '</p>
+          <p style="margin:0 0 6px;font-size:13px;color:#555;">Address</p>
+          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($address) . '</p>
+        </td>
+      </tr>
+    </table>
+  </td></tr>
+
+  <!-- Divider -->
+  <tr><td style="padding:4px 36px 0;"><hr style="border:none;border-top:1px solid #eaeaea;margin:0;"></td></tr>
+
+  <!-- Equipment Details -->
+  <tr><td style="padding:24px 36px 0;">
+    <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 14px;">Equipment Details</p>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+      <thead>
+        <tr style="background:#2d358e;">
+          <th style="padding:11px 14px;font-size:12px;font-weight:700;color:#fff;text-align:left;">Field</th>
+          <th style="padding:11px 14px;font-size:12px;font-weight:700;color:#fff;text-align:left;">Value</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr style="background:#f7f8fc;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">AC Model Number</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($model) . '</td>
+        </tr>
+        <tr style="background:#fff;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">Cooling Capacity (BTUh)</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . $btuh_display . '</td>
+        </tr>
+        <tr style="background:#f7f8fc;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">Tons</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . $tons_display . '</td>
+        </tr>
+        <tr style="background:#fff;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">Condenser Series</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($cond_series) . '</td>
+        </tr>
+        <tr style="background:#f7f8fc;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">Furnace Series</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($furn_series) . '</td>
+        </tr>
+        <tr style="background:#fff;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">Coil</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($coil_val) . '</td>
+        </tr>
+        <tr style="background:#f7f8fc;">
+          <td style="padding:11px 14px;font-size:13px;color:#555;">Income Eligibility</td>
+          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:' . ($is_low ? '#2d358e' : '#555') . ';">' . esc_html($qualify) . '</td>
+        </tr>
+      </tbody>
+    </table>
+  </td></tr>
+
+  <!-- Pricing Summary -->
+  <tr><td style="padding:24px 36px 0;">
+    <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 14px;">Pricing Summary</p>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
+      <thead>
+        <tr style="background:#eb2127;">
+          <th style="padding:12px 16px;font-size:13px;font-weight:700;color:#fff;text-align:left;">' . $price_label . '</th>
+          <th style="padding:12px 16px;font-size:13px;font-weight:700;color:#fff;text-align:right;">Monthly Cost</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr style="background:#fff5f5;">
+          <td style="padding:16px;font-size:26px;font-weight:900;color:#eb2127;">' . $price_fmt . '</td>
+          <td style="padding:16px;font-size:26px;font-weight:900;color:#eb2127;text-align:right;">' . $monthly_fmt . '<span style="font-size:13px;font-weight:400;color:#888;">/mo</span></td>
+        </tr>
+      </tbody>
+    </table>
+  </td></tr>
+
+  <!-- HVAC Issues -->
+  <tr><td style="padding:24px 36px 0;">
+    <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 10px;">Reported HVAC Issues</p>
+    <ul style="margin:0;padding-left:18px;">' .
+      implode('', array_map(fn($i) => '<li style="font-size:13px;color:#444;margin-bottom:5px;">' . esc_html($i) . '</li>', $issues ?: ['None selected'])) .
+    '</ul>
+  </td></tr>
+
+  <!-- Description -->
+  <tr><td style="padding:20px 36px 0;">
+    <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 8px;">Additional Description</p>
+    <p style="font-size:13px;color:#444;margin:0;line-height:1.65;">' . nl2br(esc_html($description ?: 'N/A')) . '</p>
+  </td></tr>
+
+  <!-- Footer -->
+  <tr><td style="padding:30px 36px;">
+    <hr style="border:none;border-top:1px solid #eaeaea;margin:0 0 20px;">
+    <p style="font-size:12px;color:#aaa;margin:0;text-align:center;">This is an automated quote summary from Liberty HVAC. A team member will contact you shortly.</p>
+    <p style="font-size:12px;color:#aaa;margin:6px 0 0;text-align:center;">© ' . date('Y') . ' Liberty HVAC — All Rights Reserved</p>
+  </td></tr>
+
+</table>
+</td></tr>
+</table>
+</body>
+</html>';
 
     $headers = [
-        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Type: text/html; charset=UTF-8',
         'From: Liberty HVAC <' . $admin_email . '>',
         'Reply-To: ' . $name . ' <' . $email . '>',
     ];
@@ -59,11 +240,16 @@ if (
         }
     }
 
-    wp_mail($admin_email, $subject, $body, $headers, $attachments);
+    /* Send to admin */
+    wp_mail($admin_email, $subject, $html_email, $headers, $attachments);
+    /* Send copy to user */
+    if ($email) {
+        wp_mail($email, 'Your Liberty HVAC Rebate Quote', $html_email, $headers);
+    }
+
     $form_sent = true;
 }
 ?>
-<!— styles scoped to this template —>
 <style>
 /* ═══════════════════════════════════════════════
    BASE RESET (scoped)
@@ -91,7 +277,6 @@ if (
     content: '';
     position: absolute;
     inset: 0;
-/*     background: rgba(0,0,0,.54); */
 }
 .rb-hero__inner {
     position: relative;
@@ -197,9 +382,9 @@ if (
     position: relative;
     accent-color: #2d358e;
 }
-    .rb-cb-item input[type="checkbox"]{
-         border: 3.5px solid #fff;
-    }
+.rb-cb-item input[type="checkbox"] {
+    border: 3.5px solid #fff;
+}
 .rb-cb-item input[type="checkbox"]:checked {
     background: #2d358e;
     border-color: #2d358e;
@@ -219,6 +404,92 @@ if (
     color: #333;
 }
 
+/* ── Model number section ── */
+.rb-model-tabs {
+    display: flex;
+    gap: 0;
+    margin-bottom: 10px;
+}
+.rb-model-tab {
+    flex: 1;
+    padding: 8px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    border: none;
+    border-bottom: 3px solid transparent;
+    background: #e4e4e4;
+    color: #666;
+    transition: all .2s;
+    text-align: center;
+}
+.rb-model-tab.rb-tab-active {
+    background: #2d358e;
+    color: #fff;
+    border-bottom-color: #eb2127;
+}
+.rb-model-panel { display: none; }
+.rb-model-panel.rb-panel-active { display: block; }
+
+/* Model image upload */
+.rb-model-img-zone {
+    position: relative;
+    background: #efefef;
+    border: 1.5px dashed #c0c0c0;
+    padding: 28px 20px 22px;
+    text-align: center;
+    cursor: pointer;
+}
+.rb-model-img-zone input[type="file"] {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    cursor: pointer;
+    width: 100%;
+    height: 100%;
+}
+.rb-model-img-zone .rb-upload-text { font-size:14px; font-weight:600; color:#888; margin:0 0 3px; }
+.rb-model-img-zone .rb-upload-sub  { font-size:12px; color:#aaa; margin:0; }
+
+/* Detecting status */
+.rb-detect-status {
+    margin-top: 8px;
+    font-size: 13px;
+    color: #2d358e;
+    font-weight: 600;
+    min-height: 20px;
+}
+.rb-detect-status.rb-error { color: #eb2127; }
+.rb-detect-status.rb-success { color: #1a8a3c; }
+
+/* ── Select dropdown ── */
+.rb-select {
+    cursor: pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='%23666' d='M6 8L0 0h12z'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 12px center;
+    padding-right: 34px;
+}
+.rb-select option { font-size: 13.5px; }
+.rb-select.rb-auto-filled {
+    background-color: #d4f0dd;
+    color: #1a5c2a;
+    font-weight: 700;
+}
+
+/* Tons auto-fill visual hint (editable) */
+#rb_model_tons.rb-auto-filled {
+    background: #d4f0dd;
+    color: #1a5c2a;
+    font-weight: 700;
+}
+#rb_model_tons:focus {
+    background: #e4e4e4 !important;
+    color: #333 !important;
+    font-weight: 400;
+}
+
 /* ── Upload zone ── */
 .rb-upload-label {
     display: block;
@@ -234,7 +505,6 @@ if (
     padding: 36px 20px 30px;
     text-align: center;
     cursor: pointer;
-    /* bottom of the zone sits behind the blue band */
     margin-bottom: 0;
 }
 .rb-upload-zone input[type="file"] {
@@ -270,14 +540,12 @@ if (
 }
 
 /* ═══════════════════════════════════════════════
-   BLUE BAND  (cuts into the upload box)
+   BLUE BAND
    ═══════════════════════════════════════════════ */
 .rb-blue-band {
     background: #2d358e;
-    /* 48px tall, pulling up to overlap the upload zone bottom */
     height: 48px;
     margin-top: -45px;
-    /* extend full width */
     width: 100%;
 }
 
@@ -286,7 +554,6 @@ if (
    ═══════════════════════════════════════════════ */
 .rb-eligibility {
     background: #2d358e;
-    /* tight padding — the blue band above already gives top space */
     padding: 8px 24px 36px;
     text-align: center;
 }
@@ -341,7 +608,6 @@ if (
     color: #222;
     font-family: inherit;
 }
-/* Alternating row colors — left cell slightly darker blue-gray */
 .rb-table tbody tr:nth-child(odd)  td:first-child { background: #c8d3df; }
 .rb-table tbody tr:nth-child(even) td:first-child { background: #d6dfe9; }
 .rb-table tbody tr:nth-child(odd)  td:last-child  { background: #d6dfe9; }
@@ -370,7 +636,6 @@ if (
     text-align: center;
     letter-spacing: .2px;
 }
-/* "I Quality" — red outline */
 .rb-qualify-btn--yes {
     border: 2px solid #eb2127;
     color: #eb2127;
@@ -380,7 +645,6 @@ if (
     background: #eb2127;
     color: #fff;
 }
-/* "I do not Quality" — gray outline */
 .rb-qualify-btn--no {
     border: 2px solid #ccc;
     border-left: none;
@@ -533,6 +797,80 @@ if (
 .rb-popup__close:hover { background: #c41a1f; }
 
 /* ═══════════════════════════════════════════════
+   VALIDATION STYLES
+   ═══════════════════════════════════════════════ */
+.rb-input.rb-field-error,
+.rb-textarea.rb-field-error {
+    border: 2px solid #eb2127 !important;
+    background: #fff0f0 !important;
+    outline: none;
+}
+.rb-field-error-msg {
+    display: none;
+    color: #eb2127;
+    font-size: 12px;
+    font-weight: 600;
+    margin-top: 4px;
+}
+.rb-field-error-msg.rb-show { display: block; }
+
+/* Model panel error highlight */
+.rb-model-img-zone.rb-field-error {
+    border-color: #eb2127 !important;
+    background: #fff0f0 !important;
+}
+
+/* Qualify buttons error state */
+.rb-qualify-error-msg {
+    display: none;
+    text-align: center;
+    color: #eb2127;
+    font-size: 12.5px;
+    font-weight: 600;
+    margin-top: 8px;
+    padding: 0 24px;
+}
+.rb-qualify-error-msg.rb-show { display: block; }
+.rb-qualify-wrap.rb-qualify-group-error .rb-qualify-btn--yes,
+.rb-qualify-wrap.rb-qualify-group-error .rb-qualify-btn--no {
+    border-color: #eb2127 !important;
+    color: #eb2127 !important;
+    animation: rbShake .35s ease;
+}
+@keyframes rbShake {
+    0%,100% { transform: translateX(0); }
+    20%      { transform: translateX(-5px); }
+    60%      { transform: translateX(5px); }
+}
+
+/* Summary error banner */
+.rb-error-banner {
+    display: none;
+    max-width: 600px;
+    margin: 14px auto 0;
+    padding: 12px 18px;
+    background: #fff0f0;
+    border-left: 4px solid #eb2127;
+    font-size: 13px;
+    font-weight: 600;
+    color: #c00;
+}
+.rb-error-banner.rb-show { display: block; }
+
+/* spinner */
+.rb-spinner {
+    display: inline-block;
+    width: 14px; height: 14px;
+    border: 2px solid #c0c8e8;
+    border-top-color: #2d358e;
+    border-radius: 50%;
+    animation: rbSpin .7s linear infinite;
+    vertical-align: middle;
+    margin-right: 6px;
+}
+@keyframes rbSpin { to { transform: rotate(360deg); } }
+
+/* ═══════════════════════════════════════════════
    RESPONSIVE
    ═══════════════════════════════════════════════ */
 @media (max-width: 768px) {
@@ -550,7 +888,7 @@ if (
     .rb-submit-wrap { padding: 0 16px; }
     .rb-submit-btn { width: 100%; }
     .rb-table thead th { font-size: 13px; padding: 11px 10px; }
-    .rb-table tbody td { font-size: 14px; padding: 11px 10px; border: 2px solid #fff;}
+    .rb-table tbody td { font-size: 14px; padding: 11px 10px; border: 2px solid #fff; }
     .rb-njgas h3 { font-size: 20px; }
     .rb-popup { padding: 36px 22px 30px; }
 }
@@ -560,20 +898,19 @@ if (
     .rb-hero__inner {
         min-height: 300px;
         display: grid;
-    justify-content: center;
+        justify-content: center;
         align-content: end;
     }
 }
-
-@media screen and (min-width:400px){
-        .rb-hero__inner {
-    min-height: 450px;
-    position: relative;
-    display: grid;
-    justify-content: center;
-    align-content: center;
-}
+@media screen and (min-width: 400px) {
+    .rb-hero__inner {
+        min-height: 450px;
+        position: relative;
+        display: grid;
+        justify-content: center;
+        align-content: center;
     }
+}
 </style>
 
 <div class="rb-wrap">
@@ -589,7 +926,7 @@ if (
     <!-- ── FORM ─────────────────────────────── -->
     <form id="rb-form" method="post" enctype="multipart/form-data" novalidate>
         <?php wp_nonce_field('rebates_form_nonce', 'rebates_nonce'); ?>
-        <input type="hidden" name="action" value="rebates_form_submit">
+        <input type="hidden" name="rb_action" value="rebates_form_submit">
         <input type="hidden" name="qualify" id="rb-qualify-val" value="">
 
         <div class="rb-form-wrap">
@@ -598,6 +935,7 @@ if (
             <div class="rb-group">
                 <label class="rb-label" for="rb_name">Name* (as it appears on utility bills)</label>
                 <input class="rb-input" type="text" id="rb_name" name="rebate_name" required>
+                <span class="rb-field-error-msg" id="err-name">Please enter your name.</span>
             </div>
 
             <!-- Email + Phone -->
@@ -605,10 +943,12 @@ if (
                 <div class="rb-group">
                     <label class="rb-label" for="rb_email">Email*</label>
                     <input class="rb-input" type="email" id="rb_email" name="rebate_email" required>
+                    <span class="rb-field-error-msg" id="err-email">Please enter a valid email address.</span>
                 </div>
                 <div class="rb-group">
                     <label class="rb-label" for="rb_phone">Phone*</label>
                     <input class="rb-input" type="tel" id="rb_phone" name="rebate_phone" required>
+                    <span class="rb-field-error-msg" id="err-phone">Please enter your phone number.</span>
                 </div>
             </div>
 
@@ -616,12 +956,55 @@ if (
             <div class="rb-group">
                 <label class="rb-label" for="rb_address">Address*</label>
                 <input class="rb-input" type="text" id="rb_address" name="rebate_address" required>
+                <span class="rb-field-error-msg" id="err-address">Please enter your address.</span>
             </div>
 
-            <!-- AC Model -->
+            <!-- AC Model Number — dual-input -->
             <div class="rb-group">
-                <label class="rb-label" for="rb_model">AC outside unit model number*</label>
-                <input class="rb-input" type="text" id="rb_model" name="rebate_model" required>
+                <label class="rb-label">AC outside unit model number*</label>
+
+                <!-- Tab switcher -->
+                <div class="rb-model-tabs">
+                    <button type="button" class="rb-model-tab rb-tab-active" id="rb-tab-manual">
+                        ✏️ &nbsp;Type Model Number
+                    </button>
+                    <button type="button" class="rb-model-tab" id="rb-tab-image">
+                        📷 &nbsp;Upload Label Photo
+                    </button>
+                </div>
+
+                <!-- Panel 1: manual -->
+                <div class="rb-model-panel rb-panel-active" id="rb-panel-manual">
+                    <input class="rb-input" type="text" id="rb_model" name="rebate_model"
+                           placeholder="e.g. CA9030UKA2" autocomplete="off">
+                    <span class="rb-field-error-msg" id="err-model">Please enter or detect the AC model number.</span>
+                </div>
+
+                <!-- Panel 2: image upload -->
+                <div class="rb-model-panel" id="rb-panel-image">
+                    <div class="rb-model-img-zone" id="rb-model-img-zone">
+                        <input type="file" id="rb_model_image" accept="image/*" aria-label="Upload model label photo">
+                        <p class="rb-upload-text">Drag &amp; drop or click to upload label photo</p>
+                        <p class="rb-upload-sub">We'll detect the model number automatically</p>
+                    </div>
+                    <div class="rb-detect-status" id="rb-detect-status"></div>
+                </div>
+            </div>
+
+            <!-- Tons dropdown -->
+            <div class="rb-group">
+                <label class="rb-label" for="rb_model_tons">Tons* <span style="font-weight:400;color:#888;font-size:12px;">(auto-detected or select manually)</span></label>
+                <select class="rb-input rb-select" id="rb_model_tons" name="rebate_tons">
+                    <option value="">— Select Tons —</option>
+                    <option value="1.5">1.5 Tons (18,000 BTUh)</option>
+                    <option value="2">2.0 Tons (24,000 BTUh)</option>
+                    <option value="2.5">2.5 Tons (30,000 BTUh)</option>
+                    <option value="3">3.0 Tons (36,000 BTUh)</option>
+                    <option value="3.5">3.5 Tons (42,000 BTUh)</option>
+                    <option value="4">4.0 Tons (48,000 BTUh)</option>
+                    <option value="5">5.0 Tons (60,000 BTUh)</option>
+                </select>
+                <span class="rb-field-error-msg" id="err-tons">Please select the Tons value.</span>
             </div>
 
             <!-- Checkboxes -->
@@ -629,7 +1012,7 @@ if (
                 <span class="rb-cb-heading">Tell us about your Heat and AC issues:</span>
                 <div class="rb-cb-item">
                     <input type="checkbox" id="iss1" name="hvac_issues[]" value="Unit is just old and its time to replace">
-                    <span>Unit is just old and its time to replace:</span>
+                    <span>Unit is just old and its time to replace</span>
                 </div>
                 <div class="rb-cb-item">
                     <input type="checkbox" id="iss2" name="hvac_issues[]" value="Some rooms get too cold while others are too hot">
@@ -658,13 +1041,12 @@ if (
                 <textarea class="rb-textarea" name="rebate_description" placeholder="Describe the issue in detail:"></textarea>
             </div>
 
-            <!-- Upload -->
+            <!-- Upload pictures -->
             <div class="rb-group">
                 <label class="rb-upload-label">Upload Picture(s)</label>
                 <div class="rb-upload-zone" id="rb-dropzone">
                     <input type="file" id="rb_pictures" name="rebate_pictures[]"
                            multiple accept="image/*" aria-label="Upload pictures">
-                    <!-- Cloud upload icon -->
                     <svg class="rb-cloud-icon" viewBox="0 0 64 64"
                          xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                         <path d="M46 30c0-7.18-5.82-13-13-13a13 13 0 0 0-12.74 10.56C16.53 28.14 12 32.35 12 37.5
@@ -682,6 +1064,11 @@ if (
             </div>
 
         </div><!-- /.rb-form-wrap -->
+
+        <!-- ── VALIDATION ERROR BANNER ────── -->
+        <div class="rb-error-banner" id="rb-error-banner">
+            ⚠️ Please fill in all required fields and select your eligibility before submitting.
+        </div>
 
         <!-- ── BLUE BAND ───────────────────── -->
         <div class="rb-blue-band"></div>
@@ -717,12 +1104,13 @@ if (
         </div>
 
         <!-- ── QUALIFY BUTTONS ─────────────── -->
-        <div class="rb-qualify-wrap">
+        <div class="rb-qualify-wrap" id="rb-qualify-wrap">
             <button type="button" class="rb-qualify-btn rb-qualify-btn--yes"
-                    id="rb-btn-yes">I Quality</button>
+                    id="rb-btn-yes">I Qualify</button>
             <button type="button" class="rb-qualify-btn rb-qualify-btn--no"
-                    id="rb-btn-no">I do not Quality</button>
+                    id="rb-btn-no">I do not Qualify</button>
         </div>
+        <div class="rb-qualify-error-msg" id="rb-qualify-error">Please select your eligibility (I Qualify / I do not Qualify)</div>
 
         <!-- ── SUBMIT ──────────────────────── -->
         <div class="rb-submit-wrap">
@@ -754,7 +1142,8 @@ if (
         </div>
         <h3 id="rb-popup-title">Thank You!</h3>
         <p>Your request has been submitted successfully.<br>
-           We'll be in touch shortly with your quote.</p>
+           We'll be in touch shortly with your quote.<br>
+           <strong>A copy has been sent to your email.</strong></p>
         <button class="rb-popup__close" id="rb-popup-close">OK, GOT IT</button>
     </div>
 </div>
@@ -764,7 +1153,157 @@ if (
 (function () {
     'use strict';
 
-    /* ── File upload names ── */
+    /* ─── BTU / Tons lookup table (mirrors PHP) ─── */
+    var BTU_MAP = {
+        '18': { btuh: 18000, tons: 1.5 },
+        '24': { btuh: 24000, tons: 2.0 },
+        '30': { btuh: 30000, tons: 2.5 },
+        '36': { btuh: 36000, tons: 3.0 },
+        '42': { btuh: 42000, tons: 3.5 },
+        '48': { btuh: 48000, tons: 4.0 },
+        '60': { btuh: 60000, tons: 5.0 }
+    };
+
+    function tonsFromModel(model) {
+        var m = model.match(/[A-Z](\d{2})[A-Z0-9]/i);
+        if (m && BTU_MAP[m[1]]) return BTU_MAP[m[1]];
+        m = model.match(/(\d{2})/);
+        if (m && BTU_MAP[m[1]]) return BTU_MAP[m[1]];
+        return null;
+    }
+
+    function applyTons(info) {
+        var tonsField = document.getElementById('rb_model_tons');
+        if (!tonsField) return;
+        if (info) {
+            /* Match against select option values: 1.5, 2, 2.5, 3, 3.5, 4, 5 */
+            var tonsStr = String(info.tons);
+            /* Convert e.g. 2.0 → "2" to match option value */
+            if (tonsStr.endsWith('.0')) tonsStr = tonsStr.slice(0, -2);
+            tonsField.value = tonsStr;
+            tonsField.classList.add('rb-auto-filled');
+            /* clear any error */
+            tonsField.classList.remove('rb-field-error');
+            var e = document.getElementById('err-tons');
+            if (e) e.classList.remove('rb-show');
+        } else {
+            tonsField.value = '';
+            tonsField.classList.remove('rb-auto-filled');
+        }
+    }
+
+    /* ─── Model number tabs ─── */
+    var tabManual  = document.getElementById('rb-tab-manual');
+    var tabImage   = document.getElementById('rb-tab-image');
+    var panelManual = document.getElementById('rb-panel-manual');
+    var panelImage  = document.getElementById('rb-panel-image');
+    var modelInput  = document.getElementById('rb_model');
+
+    function showTab(tab) {
+        var isManual = (tab === 'manual');
+        tabManual.classList.toggle('rb-tab-active', isManual);
+        tabImage.classList.toggle('rb-tab-active', !isManual);
+        panelManual.classList.toggle('rb-panel-active', isManual);
+        panelImage.classList.toggle('rb-panel-active', !isManual);
+    }
+
+    if (tabManual) tabManual.addEventListener('click', function () { showTab('manual'); });
+    if (tabImage)  tabImage.addEventListener('click',  function () { showTab('image'); });
+
+    /* ─── Manual model → auto-fill tons ─── */
+    if (modelInput) {
+        modelInput.addEventListener('input', function () {
+            applyTons(tonsFromModel(this.value.trim()));
+        });
+    }
+
+    /* ─── Image upload → Claude API → detect model ─── */
+    var modelImgInput  = document.getElementById('rb_model_image');
+    var detectStatus   = document.getElementById('rb-detect-status');
+
+    function setStatus(msg, type) {
+        if (!detectStatus) return;
+        detectStatus.className = 'rb-detect-status' + (type ? ' rb-' + type : '');
+        detectStatus.innerHTML = msg;
+    }
+
+    function toBase64(file) {
+        return new Promise(function (resolve, reject) {
+            var reader = new FileReader();
+            reader.onload  = function () { resolve(reader.result.split(',')[1]); };
+            reader.onerror = reject;
+            reader.readAsDataURL(file);
+        });
+    }
+
+    async function detectModelFromImage(file) {
+        setStatus('<span class="rb-spinner"></span>Analysing image…');
+        try {
+            var b64 = await toBase64(file);
+            var mediaType = file.type || 'image/jpeg';
+
+            var response = await fetch('https://api.anthropic.com/v1/messages', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: 'claude-sonnet-4-6',
+                    max_tokens: 200,
+                    messages: [{
+                        role: 'user',
+                        content: [
+                            {
+                                type: 'image',
+                                source: { type: 'base64', media_type: mediaType, data: b64 }
+                            },
+                            {
+                                type: 'text',
+                                text: 'Look at this AC unit label image. Extract ONLY the MODEL NO (or Model Number) value. It follows a pattern like letters+digits+letters+digits such as CA9030UKA2. Reply with ONLY the model number string, nothing else. If you cannot find it, reply with the word NOTFOUND.'
+                            }
+                        ]
+                    }]
+                })
+            });
+
+            var data = await response.json();
+            var detected = '';
+            if (data && data.content && data.content[0] && data.content[0].text) {
+                detected = data.content[0].text.trim();
+            }
+
+            if (!detected || detected === 'NOTFOUND' || detected.length < 4) {
+                setStatus('Could not detect a model number. Please type it manually.', 'error');
+                return;
+            }
+
+            /* Fill model input and switch to manual panel to show result */
+            if (modelInput) modelInput.value = detected;
+            showTab('manual');
+            setStatus('');
+
+            var info = tonsFromModel(detected);
+            applyTons(info);
+
+            if (info) {
+                setStatus('✓ Detected: <strong>' + detected + '</strong> — ' + info.tons + ' Tons (' + (info.btuh/1000) + ',000 BTUh)', 'success');
+            } else {
+                setStatus('✓ Detected model: <strong>' + detected + '</strong> (Tons could not be auto-determined)', 'success');
+            }
+
+        } catch (err) {
+            setStatus('Detection failed. Please type the model number manually.', 'error');
+            console.error('Model detection error:', err);
+        }
+    }
+
+    if (modelImgInput) {
+        modelImgInput.addEventListener('change', function () {
+            if (this.files && this.files[0]) {
+                detectModelFromImage(this.files[0]);
+            }
+        });
+    }
+
+    /* ─── Picture upload file names ─── */
     var fileInput = document.getElementById('rb_pictures');
     var fileLabel = document.getElementById('rb-file-names');
     if (fileInput && fileLabel) {
@@ -774,27 +1313,152 @@ if (
         });
     }
 
-    /* ── Qualify toggle ── */
-    var btnYes   = document.getElementById('rb-btn-yes');
-    var btnNo    = document.getElementById('rb-btn-no');
-    var qualVal  = document.getElementById('rb-qualify-val');
+    /* ─── Qualify toggle ─── */
+    var btnYes       = document.getElementById('rb-btn-yes');
+    var btnNo        = document.getElementById('rb-btn-no');
+    var qualVal      = document.getElementById('rb-qualify-val');
+    var qualifyWrap  = document.getElementById('rb-qualify-wrap');
+    var qualifyErr   = document.getElementById('rb-qualify-error');
+
+    function clearQualifyError() {
+        if (qualifyWrap) qualifyWrap.classList.remove('rb-qualify-group-error');
+        if (qualifyErr)  qualifyErr.classList.remove('rb-show');
+    }
 
     if (btnYes && btnNo && qualVal) {
         btnYes.addEventListener('click', function () {
             qualVal.value = 'I Qualify';
             btnYes.classList.add('rb-active');
             btnNo.classList.remove('rb-active');
+            clearQualifyError();
         });
         btnNo.addEventListener('click', function () {
             qualVal.value = 'I do not Qualify';
             btnNo.classList.add('rb-active');
             btnYes.classList.remove('rb-active');
+            clearQualifyError();
         });
     }
 
-    /* ── Popup helpers ── */
-    var overlay   = document.getElementById('rb-overlay');
-    var closeBtn  = document.getElementById('rb-popup-close');
+    /* ─── Clear error on input ─── */
+    function clearFieldError(inputEl, errId) {
+        if (!inputEl) return;
+        inputEl.addEventListener('input', function () {
+            inputEl.classList.remove('rb-field-error');
+            var e = document.getElementById(errId);
+            if (e) e.classList.remove('rb-show');
+        });
+    }
+    clearFieldError(document.getElementById('rb_name'),       'err-name');
+    clearFieldError(document.getElementById('rb_email'),      'err-email');
+    clearFieldError(document.getElementById('rb_phone'),      'err-phone');
+    clearFieldError(document.getElementById('rb_address'),    'err-address');
+    clearFieldError(document.getElementById('rb_model'),      'err-model');
+    /* Tons is a select — listen on 'change' */
+    var tonsSelect = document.getElementById('rb_model_tons');
+    if (tonsSelect) {
+        tonsSelect.addEventListener('change', function () {
+            tonsSelect.classList.remove('rb-field-error', 'rb-auto-filled');
+            var e = document.getElementById('err-tons');
+            if (e) e.classList.remove('rb-show');
+        });
+    }
+
+    /* ─── Form validation on submit ─── */
+    var rbForm      = document.getElementById('rb-form');
+    var errorBanner = document.getElementById('rb-error-banner');
+
+    function showFieldError(inputEl, errId) {
+        if (inputEl) inputEl.classList.add('rb-field-error');
+        var e = document.getElementById(errId);
+        if (e) e.classList.add('rb-show');
+    }
+    function hideFieldError(inputEl, errId) {
+        if (inputEl) inputEl.classList.remove('rb-field-error');
+        var e = document.getElementById(errId);
+        if (e) e.classList.remove('rb-show');
+    }
+
+    if (rbForm) {
+        rbForm.addEventListener('submit', function (e) {
+            var valid = true;
+
+            /* Name */
+            var fName = document.getElementById('rb_name');
+            if (!fName || !fName.value.trim()) {
+                showFieldError(fName, 'err-name');
+                valid = false;
+            } else { hideFieldError(fName, 'err-name'); }
+
+            /* Email */
+            var fEmail = document.getElementById('rb_email');
+            var emailOk = fEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fEmail.value.trim());
+            if (!emailOk) {
+                showFieldError(fEmail, 'err-email');
+                valid = false;
+            } else { hideFieldError(fEmail, 'err-email'); }
+
+            /* Phone */
+            var fPhone = document.getElementById('rb_phone');
+            if (!fPhone || !fPhone.value.trim()) {
+                showFieldError(fPhone, 'err-phone');
+                valid = false;
+            } else { hideFieldError(fPhone, 'err-phone'); }
+
+            /* Address */
+            var fAddr = document.getElementById('rb_address');
+            if (!fAddr || !fAddr.value.trim()) {
+                showFieldError(fAddr, 'err-address');
+                valid = false;
+            } else { hideFieldError(fAddr, 'err-address'); }
+
+            /* Model */
+            var fModel = document.getElementById('rb_model');
+            if (!fModel || !fModel.value.trim()) {
+                showFieldError(fModel, 'err-model');
+                /* Also highlight image panel zone if that tab is active */
+                var imgZone = document.getElementById('rb-model-img-zone');
+                if (imgZone) imgZone.classList.add('rb-field-error');
+                valid = false;
+            } else {
+                hideFieldError(fModel, 'err-model');
+                var imgZone2 = document.getElementById('rb-model-img-zone');
+                if (imgZone2) imgZone2.classList.remove('rb-field-error');
+            }
+
+            /* Tons */
+            var fTons = document.getElementById('rb_model_tons');
+            if (!fTons || fTons.value === '' || fTons.value === null) {
+                showFieldError(fTons, 'err-tons');
+                valid = false;
+            } else { hideFieldError(fTons, 'err-tons'); }
+
+            /* Qualify selection */
+            var qualSelected = qualVal && qualVal.value.trim() !== '';
+            if (!qualSelected) {
+                if (qualifyWrap) qualifyWrap.classList.add('rb-qualify-group-error');
+                if (qualifyErr)  qualifyErr.classList.add('rb-show');
+                valid = false;
+            } else { clearQualifyError(); }
+
+            /* If invalid — block submit, show banner, scroll to first error */
+            if (!valid) {
+                e.preventDefault();
+                if (errorBanner) errorBanner.classList.add('rb-show');
+                /* scroll to first red field */
+                var firstErr = rbForm.querySelector('.rb-field-error, .rb-qualify-group-error');
+                if (firstErr) {
+                    firstErr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+            } else {
+                if (errorBanner) errorBanner.classList.remove('rb-show');
+            }
+        });
+    }
+
+    /* ─── Popup helpers ─── */
+    var overlay  = document.getElementById('rb-overlay');
+    var closeBtn = document.getElementById('rb-popup-close');
 
     function openPopup() {
         overlay.classList.add('rb-show');
@@ -809,8 +1473,6 @@ if (
     if (overlay)  overlay.addEventListener('click', function (e) {
         if (e.target === overlay) closePopup();
     });
-
-    /* Close on Escape key */
     document.addEventListener('keydown', function (e) {
         if ((e.key === 'Escape' || e.keyCode === 27) &&
             overlay && overlay.classList.contains('rb-show')) {
@@ -818,14 +1480,10 @@ if (
         }
     });
 
-    /* Expose to PHP-injected inline script */
     window.rbShowPopup = openPopup;
 
     <?php if ($form_sent): ?>
-    /* Form was submitted server-side — show popup on page load */
-    document.addEventListener('DOMContentLoaded', function () {
-        openPopup();
-    });
+    document.addEventListener('DOMContentLoaded', function () { openPopup(); });
     <?php endif; ?>
 
 })();
