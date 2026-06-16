@@ -341,6 +341,8 @@ if (
     font-size: 13px;
 }
 .rb-textarea {
+    z-index: 1;
+    position: relative;
     height: 112px;
     resize: vertical;
 }
@@ -607,6 +609,7 @@ if (
     text-align: center;
     color: #222;
     font-family: inherit;
+    border: 1px solid #fff;
 }
 .rb-table tbody tr:nth-child(odd)  td:first-child { background: #c8d3df; }
 .rb-table tbody tr:nth-child(even) td:first-child { background: #d6dfe9; }
@@ -976,7 +979,7 @@ if (
                 <!-- Panel 1: manual -->
                 <div class="rb-model-panel rb-panel-active" id="rb-panel-manual">
                     <input class="rb-input" type="text" id="rb_model" name="rebate_model"
-                           placeholder="e.g. CA9030UKA2" autocomplete="off">
+                           placeholder="e.g. CA9030UKA2, 4TTR3036L1000AA, 13ACXN036-230…" autocomplete="off">
                     <span class="rb-field-error-msg" id="err-model">Please enter or detect the AC model number.</span>
                 </div>
 
@@ -1039,28 +1042,6 @@ if (
             <!-- Textarea -->
             <div class="rb-group">
                 <textarea class="rb-textarea" name="rebate_description" placeholder="Describe the issue in detail:"></textarea>
-            </div>
-
-            <!-- Upload pictures -->
-            <div class="rb-group">
-                <label class="rb-upload-label">Upload Picture(s)</label>
-                <div class="rb-upload-zone" id="rb-dropzone">
-                    <input type="file" id="rb_pictures" name="rebate_pictures[]"
-                           multiple accept="image/*" aria-label="Upload pictures">
-                    <svg class="rb-cloud-icon" viewBox="0 0 64 64"
-                         xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-                        <path d="M46 30c0-7.18-5.82-13-13-13a13 13 0 0 0-12.74 10.56C16.53 28.14 12 32.35 12 37.5
-                                 12 43.3 16.7 48 22.5 48H46a9 9 0 0 0 0-18z" fill="#c8c8c8"/>
-                        <line x1="32" y1="55" x2="32" y2="38"
-                              stroke="#b0b0b0" stroke-width="3" stroke-linecap="round"/>
-                        <polyline points="25,45 32,38 39,45" fill="none"
-                                  stroke="#b0b0b0" stroke-width="3"
-                                  stroke-linecap="round" stroke-linejoin="round"/>
-                    </svg>
-                    <p class="rb-upload-text">Drag and drop or click here</p>
-                    <p class="rb-upload-sub">to upload your image (max 2mb)</p>
-                    <div class="rb-file-names" id="rb-file-names"></div>
-                </div>
             </div>
 
         </div><!-- /.rb-form-wrap -->
@@ -1165,10 +1146,33 @@ if (
     };
 
     function tonsFromModel(model) {
-        var m = model.match(/[A-Z](\d{2})[A-Z0-9]/i);
+        if (!model) return null;
+        var m;
+        /* Pattern 1: classic Lennox/Carrier/Trane style — letter + 2-digit BTU code + letter/digit */
+        m = model.match(/[A-Z](\d{2})[A-Z0-9]/i);
         if (m && BTU_MAP[m[1]]) return BTU_MAP[m[1]];
-        m = model.match(/(\d{2})/);
-        if (m && BTU_MAP[m[1]]) return BTU_MAP[m[1]];
+        /* Pattern 2: dash-separated segments e.g. 13ACXN036-230 → 036 = 36 = 3 tons */
+        m = model.match(/[-_]0?(\d{2,3})[-_]/);
+        if (m) {
+            var seg = m[1].replace(/^0+/, ''); /* strip leading zeros */
+            if (seg.length === 3) seg = seg.slice(0, 2); /* 036 → 03 → 36 fallthrough below */
+            if (BTU_MAP[seg]) return BTU_MAP[seg];
+        }
+        /* Pattern 3: 3-digit code e.g. 036, 048 → strip leading zero */
+        m = model.match(/0(\d{2})/g);
+        if (m) {
+            for (var i = 0; i < m.length; i++) {
+                var code = m[i].slice(1); /* remove leading 0 */
+                if (BTU_MAP[code]) return BTU_MAP[code];
+            }
+        }
+        /* Pattern 4: standalone 2-digit BTU code anywhere */
+        m = model.match(/(\d{2})/g);
+        if (m) {
+            for (var j = 0; j < m.length; j++) {
+                if (BTU_MAP[m[j]]) return BTU_MAP[m[j]];
+            }
+        }
         return null;
     }
 
@@ -1237,17 +1241,18 @@ if (
     }
 
     async function detectModelFromImage(file) {
-        setStatus('<span class="rb-spinner"></span>Analysing image…');
+        setStatus('<span class="rb-spinner"></span>Reading label…');
         try {
             var b64 = await toBase64(file);
             var mediaType = file.type || 'image/jpeg';
 
-            var response = await fetch('https://api.anthropic.com/v1/messages', {
+            /* ── Step 1: Extract any identifier from the label image ── */
+            var step1 = await fetch('https://api.anthropic.com/v1/messages', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     model: 'claude-sonnet-4-6',
-                    max_tokens: 200,
+                    max_tokens: 300,
                     messages: [{
                         role: 'user',
                         content: [
@@ -1257,36 +1262,106 @@ if (
                             },
                             {
                                 type: 'text',
-                                text: 'Look at this AC unit label image. Extract ONLY the MODEL NO (or Model Number) value. It follows a pattern like letters+digits+letters+digits such as CA9030UKA2. Reply with ONLY the model number string, nothing else. If you cannot find it, reply with the word NOTFOUND.'
+                                text: 'This is an AC / HVAC unit label. Find and extract identifiers in this priority order:\n1. Model No / Model Number / Model\n2. Serial No / Serial Number\n3. Style No / Style Number\n4. Any other product identifier code visible on the label.\n\nAC model numbers can be in ANY format — alphanumeric strings of varying length and pattern (e.g. CA9030UKA2, 4TTR3036L1000AA, RA1436AJ1NA, 13ACXN036-230, GSX160361, etc.).\n\nRespond ONLY with a valid JSON object, no markdown, no extra text:\n{"identifier_type": "Model No", "value": "EXTRACTED_VALUE", "brand": "BRAND_IF_VISIBLE"}\n\nIf nothing is found respond: {"identifier_type": null, "value": null, "brand": null}'
                             }
                         ]
                     }]
                 })
             });
 
-            var data = await response.json();
-            var detected = '';
-            if (data && data.content && data.content[0] && data.content[0].text) {
-                detected = data.content[0].text.trim();
+            var d1 = await step1.json();
+            var rawText = '';
+            if (d1 && d1.content && d1.content[0] && d1.content[0].text) {
+                rawText = d1.content[0].text.trim();
             }
 
-            if (!detected || detected === 'NOTFOUND' || detected.length < 4) {
-                setStatus('Could not detect a model number. Please type it manually.', 'error');
+            /* Parse JSON, stripping any accidental backtick fences */
+            var parsed = null;
+            try {
+                var clean = rawText.replace(/```[a-z]*|```/gi, '').trim();
+                parsed = JSON.parse(clean);
+            } catch(pe) {
+                /* If JSON parse failed, the extraction itself failed */
+            }
+
+            if (!parsed || !parsed.value || parsed.value === 'null') {
+                setStatus('Could not read any identifier from the label. Please type the model number manually.', 'error');
                 return;
             }
 
-            /* Fill model input and switch to manual panel to show result */
-            if (modelInput) modelInput.value = detected;
+            var identType  = parsed.identifier_type || 'Identifier';
+            var identValue = parsed.value.trim();
+            var brand      = parsed.brand || '';
+
+            /* Fill the model input immediately so the user can see what was found */
+            if (modelInput) modelInput.value = identValue;
             showTab('manual');
-            setStatus('');
 
-            var info = tonsFromModel(detected);
-            applyTons(info);
+            /* First try local BTU lookup */
+            var localInfo = tonsFromModel(identValue);
+            if (localInfo) {
+                applyTons(localInfo);
+                setStatus('✓ ' + identType + ': <strong>' + identValue + '</strong> — ' + localInfo.tons + ' Tons (' + (localInfo.btuh / 1000) + ',000 BTUh)', 'success');
+                return;
+            }
 
-            if (info) {
-                setStatus('✓ Detected: <strong>' + detected + '</strong> — ' + info.tons + ' Tons (' + (info.btuh/1000) + ',000 BTUh)', 'success');
+            /* ── Step 2: Web search to find AC specs / tons ── */
+            setStatus('<span class="rb-spinner"></span>Found <strong>' + identValue + '</strong> — looking up specs…');
+
+            var searchQuery = (brand ? brand + ' ' : '') + identValue + ' air conditioner BTU tons specifications';
+
+            var step2 = await fetch('https://api.anthropic.com/v1/messages', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model: 'claude-sonnet-4-6',
+                    max_tokens: 400,
+                    tools: [{ type: 'web_search_20250305', name: 'web_search' }],
+                    messages: [{
+                        role: 'user',
+                        content: 'Search for the AC unit with ' + identType + ' "' + identValue + '"' + (brand ? ' brand "' + brand + '"' : '') + '. Find its cooling capacity in BTU and tons. Respond ONLY with valid JSON (no markdown):\n{"tons": 3.0, "btuh": 36000, "model_confirmed": "EXACT_MODEL_STRING"}\nIf not found: {"tons": null, "btuh": null, "model_confirmed": null}'
+                    }]
+                })
+            });
+
+            var d2 = await step2.json();
+            var rawText2 = d2.content
+                ? d2.content.filter(function(b){ return b.type === 'text'; }).map(function(b){ return b.text; }).join('')
+                : '';
+
+            var specs = null;
+            try {
+                var clean2 = rawText2.replace(/```[a-z]*|```/gi, '').trim();
+                /* Extract JSON object if text contains extra prose */
+                var jsonMatch = clean2.match(/\{[\s\S]*\}/);
+                if (jsonMatch) specs = JSON.parse(jsonMatch[0]);
+            } catch(se) { /* ignore */ }
+
+            if (specs && specs.tons) {
+                /* Map found tons to our BTU_MAP */
+                var tonsNum = parseFloat(specs.tons);
+                var btuhNum = specs.btuh ? parseInt(specs.btuh) : Math.round(tonsNum * 12000);
+                var syntheticInfo = { tons: tonsNum, btuh: btuhNum };
+                applyTons(syntheticInfo);
+
+                /* Also update model field with confirmed model string if available */
+                var confirmed = specs.model_confirmed || identValue;
+                if (modelInput && confirmed && confirmed !== 'null') {
+                    modelInput.value = confirmed;
+                }
+
+                setStatus(
+                    '✓ ' + identType + ': <strong>' + (confirmed || identValue) + '</strong> — ' +
+                    tonsNum + ' Tons (' + (btuhNum / 1000).toFixed(0) + ',000 BTUh) via web lookup',
+                    'success'
+                );
             } else {
-                setStatus('✓ Detected model: <strong>' + detected + '</strong> (Tons could not be auto-determined)', 'success');
+                /* Web search didn't find specs — still keep identifier in field */
+                applyTons(null);
+                setStatus(
+                    '✓ ' + identType + ' detected: <strong>' + identValue + '</strong> — Tons not found. Please select manually.',
+                    'success'
+                );
             }
 
         } catch (err) {
