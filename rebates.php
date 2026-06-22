@@ -5,7 +5,7 @@
 
 get_header();
 
-/* ── Pricing table (from table.xlsx) ─────────────────────────────────── */
+/* ── Pricing table ────────────────────────────────────────────────────── */
 $pricing_table = [
     1.5 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
     2.0 => ['condenser_series'=>'Lennox ML14','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>14000,'monthly_high'=>233.33,'price_low'=>13400,'monthly_low'=>111.67],
@@ -16,7 +16,7 @@ $pricing_table = [
     5.0 => ['condenser_series'=>'Lennox ML17','furnace_series'=>'Lennox ML196','coil'=>'Cased w/TXV','price_high'=>16500,'monthly_high'=>275.00,'price_low'=>15900,'monthly_low'=>132.50],
 ];
 
-/* BTU map: numeric code in model → tons */
+/* BTU map */
 $btu_map = [
     '18'=>['btuh'=>18000,'tons'=>1.5],
     '24'=>['btuh'=>24000,'tons'=>2.0],
@@ -40,17 +40,147 @@ function rb_tons_from_model($model, $btu_map) {
     return null;
 }
 
+/* ── AJAX handler: proxy Claude API call (server-side, keeps key secret) ─ */
+add_action('wp_ajax_rb_detect_model',        'rb_detect_model_ajax');
+add_action('wp_ajax_nopriv_rb_detect_model', 'rb_detect_model_ajax');
+function rb_detect_model_ajax() {
+    /* Verify nonce */
+    if ( ! isset($_POST['nonce']) || ! wp_verify_nonce($_POST['nonce'], 'rb_detect_model_nonce') ) {
+        wp_send_json_error(['message' => 'Security check failed.'], 403);
+    }
+
+    $api_key = defined('ANTHROPIC_API_KEY') ? ANTHROPIC_API_KEY : get_option('anthropic_api_key', '');
+    if ( empty($api_key) ) {
+        wp_send_json_error(['message' => 'API key not configured. Please type the model number manually.'], 500);
+    }
+
+    /* ── Step 1: Image → identifier ── */
+    $image_b64  = sanitize_text_field($_POST['image_b64']   ?? '');
+    $media_type = sanitize_text_field($_POST['media_type']  ?? 'image/jpeg');
+
+    $allowed_types = ['image/jpeg','image/png','image/gif','image/webp'];
+    if ( ! in_array($media_type, $allowed_types, true) ) {
+        wp_send_json_error(['message' => 'Unsupported image type.'], 400);
+    }
+
+    $step1_body = wp_json_encode([
+        'model'      => 'claude-sonnet-4-6',
+        'max_tokens' => 300,
+        'messages'   => [[
+            'role'    => 'user',
+            'content' => [
+                [
+                    'type'   => 'image',
+                    'source' => ['type' => 'base64', 'media_type' => $media_type, 'data' => $image_b64],
+                ],
+                [
+                    'type' => 'text',
+                    'text' => "This is an AC / HVAC unit label. Find and extract identifiers in this priority order:\n1. Model No / Model Number / Model\n2. Serial No / Serial Number\n3. Style No / Style Number\n4. Any other product identifier code visible on the label.\n\nAC model numbers can be in ANY format (e.g. CA9030UKA2, 4TTR3036L1000AA, 13ACXN036-230).\n\nRespond ONLY with valid JSON, no markdown:\n{\"identifier_type\":\"Model No\",\"value\":\"EXTRACTED_VALUE\",\"brand\":\"BRAND_IF_VISIBLE\"}\n\nIf nothing found: {\"identifier_type\":null,\"value\":null,\"brand\":null}",
+                ],
+            ],
+        ]],
+    ]);
+
+    $r1 = wp_remote_post('https://api.anthropic.com/v1/messages', [
+        'timeout' => 30,
+        'headers' => [
+            'Content-Type'      => 'application/json',
+            'x-api-key'         => $api_key,
+            'anthropic-version' => '2023-06-01',
+        ],
+        'body' => $step1_body,
+    ]);
+
+    if ( is_wp_error($r1) ) {
+        wp_send_json_error(['message' => 'API connection failed: ' . $r1->get_error_message()], 502);
+    }
+
+    $d1 = json_decode(wp_remote_retrieve_body($r1), true);
+    $raw1 = $d1['content'][0]['text'] ?? '';
+    $clean1 = preg_replace('/```[a-z]*|```/i', '', $raw1);
+    $parsed = json_decode(trim($clean1), true);
+
+    if ( empty($parsed['value']) || $parsed['value'] === 'null' ) {
+        wp_send_json_error(['message' => 'Could not read any identifier from the label. Please type the model number manually.'], 200);
+    }
+
+    $ident_type  = $parsed['identifier_type'] ?? 'Identifier';
+    $ident_value = trim($parsed['value']);
+    $brand       = $parsed['brand'] ?? '';
+
+    /* ── Step 2: Web search for BTU/tons ── */
+    $step2_body = wp_json_encode([
+        'model'      => 'claude-sonnet-4-6',
+        'max_tokens' => 400,
+        'tools'      => [['type' => 'web_search_20250305', 'name' => 'web_search']],
+        'messages'   => [[
+            'role'    => 'user',
+            'content' => 'Search for the AC unit with ' . $ident_type . ' "' . $ident_value . '"' .
+                         ($brand ? ' brand "' . $brand . '"' : '') .
+                         '. Find its cooling capacity in BTU and tons. Respond ONLY with valid JSON (no markdown):' .
+                         '{"tons":3.0,"btuh":36000,"model_confirmed":"EXACT_MODEL_STRING"}' .
+                         ' If not found: {"tons":null,"btuh":null,"model_confirmed":null}',
+        ]],
+    ]);
+
+    $r2 = wp_remote_post('https://api.anthropic.com/v1/messages', [
+        'timeout' => 40,
+        'headers' => [
+            'Content-Type'      => 'application/json',
+            'x-api-key'         => $api_key,
+            'anthropic-version' => '2023-06-01',
+        ],
+        'body' => $step2_body,
+    ]);
+
+    $specs = null;
+    if ( ! is_wp_error($r2) ) {
+        $d2 = json_decode(wp_remote_retrieve_body($r2), true);
+        $raw2 = '';
+        foreach ( ($d2['content'] ?? []) as $blk ) {
+            if ( ($blk['type'] ?? '') === 'text' ) $raw2 .= $blk['text'];
+        }
+        $clean2 = preg_replace('/```[a-z]*|```/i', '', $raw2);
+        if ( preg_match('/\{[\s\S]*\}/', $clean2, $jm) ) {
+            $specs = json_decode($jm[0], true);
+        }
+    }
+
+    wp_send_json_success([
+        'ident_type'       => $ident_type,
+        'ident_value'      => $ident_value,
+        'brand'            => $brand,
+        'tons'             => $specs['tons']            ?? null,
+        'btuh'             => $specs['btuh']            ?? null,
+        'model_confirmed'  => $specs['model_confirmed'] ?? null,
+    ]);
+}
+
 /* ── Handle form submission ───────────────────────────────────────────── */
 $form_sent = false;
+
+/* One-shot lock: hash the submitted nonce and store it as a transient for
+   60 seconds. If the same nonce arrives a second time (double-submit, browser
+   reload, or any re-fire) the send is skipped entirely, preventing duplicates. */
+$_rb_nonce_val    = $_POST['rebates_nonce'] ?? '';
+$_rb_lock_key     = 'rb_sent_' . md5( $_rb_nonce_val );
+$_rb_already_sent = $_rb_nonce_val && get_transient( $_rb_lock_key );
+
 if (
+    ! $_rb_already_sent &&
     isset($_POST['rebates_nonce']) &&
     wp_verify_nonce($_POST['rebates_nonce'], 'rebates_form_nonce') &&
     isset($_POST['rb_action']) && $_POST['rb_action'] === 'rebates_form_submit'
 ) {
+    /* Mark this nonce as used for 60 s — blocks any retry or reload duplication */
+    set_transient( $_rb_lock_key, 1, 60 );
     $name        = sanitize_text_field($_POST['rebate_name']        ?? '');
     $email       = sanitize_email($_POST['rebate_email']            ?? '');
     $phone       = sanitize_text_field($_POST['rebate_phone']       ?? '');
     $address     = sanitize_text_field($_POST['rebate_address']     ?? '');
+    $city        = sanitize_text_field($_POST['rebate_city']        ?? '');
+    $state       = sanitize_text_field($_POST['rebate_state']       ?? '');
+    $zip         = sanitize_text_field($_POST['rebate_zip']         ?? '');
     $model       = sanitize_text_field($_POST['rebate_model']       ?? '');
     $tons_val    = sanitize_text_field($_POST['rebate_tons']        ?? '');
     $description = sanitize_textarea_field($_POST['rebate_description'] ?? '');
@@ -59,33 +189,42 @@ if (
                    ? array_map('sanitize_text_field', (array)$_POST['hvac_issues'])
                    : [];
 
-    /* Derive BTU/tons info — prefer model-based detection, fall back to dropdown */
+    /* Full address for display */
+    $full_address = $address;
+    if ( $city || $state || $zip ) {
+        $full_address .= '<br>' . esc_html($city);
+        if ($state) $full_address .= ', ' . esc_html($state);
+        if ($zip)   $full_address .= ' ' . esc_html($zip);
+    }
+
+    /* Derive BTU / tons */
     $btu_info  = rb_tons_from_model($model, $btu_map);
     $tons_num  = $btu_info ? $btu_info['tons'] : floatval($tons_val);
-    /* Normalise 2.0 → 2.0 so array key lookup works for both "2" and "2.0" */
     $tons_num  = floatval($tons_num);
 
     /* Look up pricing row */
     $pricing   = $pricing_table[$tons_num] ?? null;
     $is_low    = (stripos($qualify, 'not') === false && trim($qualify) !== '');
 
-    $issues_str = $issues ? implode("\n  - ", $issues) : 'None selected';
-    $admin_email = get_option('admin_email');
+    /* ── Fixed recipient + domain ── */
+    $to_email    = 'service@lhvac.com';
+    $site_domain = parse_url( get_site_url(), PHP_URL_HOST );
     $subject     = 'New Rebate Request – ' . $name;
 
+    /* ── Pricing strings ── */
+    $price_label  = $is_low ? 'Price After Rebate (Low Income)'  : 'Price After Rebate (High Income)';
+    $price_val    = $is_low ? ($pricing['price_low']   ?? 'N/A') : ($pricing['price_high']   ?? 'N/A');
+    $monthly_val  = $is_low ? ($pricing['monthly_low'] ?? 'N/A') : ($pricing['monthly_high'] ?? 'N/A');
+    $price_fmt    = is_numeric($price_val)   ? '$' . number_format($price_val,   2) : $price_val;
+    $monthly_fmt  = is_numeric($monthly_val) ? '$' . number_format($monthly_val, 2) : $monthly_val;
+
+    $cond_series  = $pricing['condenser_series'] ?? 'N/A';
+    $furn_series  = $pricing['furnace_series']   ?? 'N/A';
+    $coil_val     = $pricing['coil']             ?? 'N/A';
+    $btuh_display = $btu_info ? number_format($btu_info['btuh']) . ' BTUh' : 'N/A';
+    $tons_display = $tons_num ? $tons_num . ' Tons' : 'N/A';
+
     /* ── Build HTML email ── */
-    $price_label   = $is_low ? 'Price After Rebate (Low Income)'  : 'Price After Rebate (High Income)';
-    $price_val     = $is_low ? ($pricing['price_low']   ?? 'N/A') : ($pricing['price_high']   ?? 'N/A');
-    $monthly_val   = $is_low ? ($pricing['monthly_low'] ?? 'N/A') : ($pricing['monthly_high'] ?? 'N/A');
-    $price_fmt     = is_numeric($price_val)   ? '$' . number_format($price_val, 2) : $price_val;
-    $monthly_fmt   = is_numeric($monthly_val) ? '$' . number_format($monthly_val, 2) : $monthly_val;
-
-    $cond_series   = $pricing['condenser_series'] ?? 'N/A';
-    $furn_series   = $pricing['furnace_series']   ?? 'N/A';
-    $coil_val      = $pricing['coil']             ?? 'N/A';
-    $btuh_display  = $btu_info ? number_format($btu_info['btuh']) . ' BTUh' : 'N/A';
-    $tons_display  = $tons_num ? $tons_num . ' Tons' : 'N/A';
-
     $html_email = '<!DOCTYPE html>
 <html>
 <head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
@@ -95,36 +234,35 @@ if (
 <table width="620" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:4px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,.12);">
 
   <!-- Header -->
-  <tr><td style="background:#2d358e;padding:32px 36px 24px;">
-    <table width="100%" cellpadding="0" cellspacing="0">
-      <tr>
-        <td><p style="color:#fff;font-size:22px;font-weight:900;margin:0;letter-spacing:.5px;">Liberty HVAC</p>
-            <p style="color:rgba(255,255,255,.75);font-size:13px;margin:4px 0 0;">Rebate Request — Quote Summary</p></td>
-        <td align="right"><p style="color:#fff;font-size:13px;margin:0;opacity:.8;">Date: ' . date('F j, Y') . '</p>
-            <p style="color:#eb2127;font-size:11px;font-weight:700;letter-spacing:1px;margin:4px 0 0;text-transform:uppercase;">INVOICE</p></td>
-      </tr>
-    </table>
+  <tr><td style="background:#2d358e;padding:28px 36px 22px;">
+    <table width="100%" cellpadding="0" cellspacing="0"><tr>
+      <td><img src="https://libertyhvac.pro/wp-content/uploads/2024/12/Liberty-Hvac-Logo_bw.png"
+               alt="Liberty HVAC" width="180" height="auto"
+               style="display:block;width:180px;height:auto;max-width:180px;border:0;outline:0;">
+          <p style="color:rgba(255,255,255,.75);font-size:13px;margin:8px 0 0;">Rebate Request — Quote Summary</p></td>
+      <td align="right"><p style="color:#fff;font-size:13px;margin:0;opacity:.8;">Date: ' . date('F j, Y') . '</p>
+          <p style="color:#eb2127;font-size:11px;font-weight:700;letter-spacing:1px;margin:4px 0 0;text-transform:uppercase;">INVOICE</p></td>
+    </tr></table>
   </td></tr>
 
   <!-- Client Info -->
   <tr><td style="padding:28px 36px 0;">
     <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 12px;">Client Information</p>
-    <table width="100%" cellpadding="0" cellspacing="0">
-      <tr>
-        <td width="50%" style="vertical-align:top;padding-right:16px;">
-          <p style="margin:0 0 6px;font-size:13px;color:#555;">Name</p>
-          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($name) . '</p>
-          <p style="margin:0 0 6px;font-size:13px;color:#555;">Email</p>
-          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($email) . '</p>
-        </td>
-        <td width="50%" style="vertical-align:top;">
-          <p style="margin:0 0 6px;font-size:13px;color:#555;">Phone</p>
-          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($phone) . '</p>
-          <p style="margin:0 0 6px;font-size:13px;color:#555;">Address</p>
-          <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($address) . '</p>
-        </td>
-      </tr>
-    </table>
+    <table width="100%" cellpadding="0" cellspacing="0"><tr>
+      <td width="50%" style="vertical-align:top;padding-right:16px;">
+        <p style="margin:0 0 6px;font-size:13px;color:#555;">Name</p>
+        <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($name) . '</p>
+        <p style="margin:0 0 6px;font-size:13px;color:#555;">Email</p>
+        <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($email) . '</p>
+      </td>
+      <td width="50%" style="vertical-align:top;">
+        <p style="margin:0 0 6px;font-size:13px;color:#555;">Phone</p>
+        <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($phone) . '</p>
+        <p style="margin:0 0 6px;font-size:13px;color:#555;">Address</p>
+        <p style="margin:0 0 4px;font-size:14px;font-weight:700;color:#222;">' . esc_html($address) . '</p>
+        <p style="margin:0 0 16px;font-size:14px;font-weight:700;color:#222;">' . esc_html($city) . ($state ? ', ' . esc_html($state) : '') . ($zip ? ' ' . esc_html($zip) : '') . '</p>
+      </td>
+    </tr></table>
   </td></tr>
 
   <!-- Divider -->
@@ -134,41 +272,18 @@ if (
   <tr><td style="padding:24px 36px 0;">
     <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 14px;">Equipment Details</p>
     <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
-      <thead>
-        <tr style="background:#2d358e;">
-          <th style="padding:11px 14px;font-size:12px;font-weight:700;color:#fff;text-align:left;">Field</th>
-          <th style="padding:11px 14px;font-size:12px;font-weight:700;color:#fff;text-align:left;">Value</th>
-        </tr>
-      </thead>
+      <thead><tr style="background:#2d358e;">
+        <th style="padding:11px 14px;font-size:12px;font-weight:700;color:#fff;text-align:left;">Field</th>
+        <th style="padding:11px 14px;font-size:12px;font-weight:700;color:#fff;text-align:left;">Value</th>
+      </tr></thead>
       <tbody>
-        <tr style="background:#f7f8fc;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">AC Model Number</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($model) . '</td>
-        </tr>
-        <tr style="background:#fff;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">Cooling Capacity (BTUh)</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . $btuh_display . '</td>
-        </tr>
-        <tr style="background:#f7f8fc;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">Tons</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . $tons_display . '</td>
-        </tr>
-        <tr style="background:#fff;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">Condenser Series</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($cond_series) . '</td>
-        </tr>
-        <tr style="background:#f7f8fc;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">Furnace Series</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($furn_series) . '</td>
-        </tr>
-        <tr style="background:#fff;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">Coil</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($coil_val) . '</td>
-        </tr>
-        <tr style="background:#f7f8fc;">
-          <td style="padding:11px 14px;font-size:13px;color:#555;">Income Eligibility</td>
-          <td style="padding:11px 14px;font-size:13px;font-weight:700;color:' . ($is_low ? '#2d358e' : '#555') . ';">' . esc_html($qualify) . '</td>
-        </tr>
+        <tr style="background:#f7f8fc;"><td style="padding:11px 14px;font-size:13px;color:#555;">AC Model Number</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($model) . '</td></tr>
+        <tr style="background:#fff;"><td style="padding:11px 14px;font-size:13px;color:#555;">Cooling Capacity (BTUh)</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . $btuh_display . '</td></tr>
+        <tr style="background:#f7f8fc;"><td style="padding:11px 14px;font-size:13px;color:#555;">Tons</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . $tons_display . '</td></tr>
+        <tr style="background:#fff;"><td style="padding:11px 14px;font-size:13px;color:#555;">Condenser Series</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($cond_series) . '</td></tr>
+        <tr style="background:#f7f8fc;"><td style="padding:11px 14px;font-size:13px;color:#555;">Furnace Series</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($furn_series) . '</td></tr>
+        <tr style="background:#fff;"><td style="padding:11px 14px;font-size:13px;color:#555;">Coil</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:#222;">' . esc_html($coil_val) . '</td></tr>
+        <tr style="background:#f7f8fc;"><td style="padding:11px 14px;font-size:13px;color:#555;">Income Eligibility</td><td style="padding:11px 14px;font-size:13px;font-weight:700;color:' . ($is_low ? '#2d358e' : '#555') . ';">' . esc_html($qualify) . '</td></tr>
       </tbody>
     </table>
   </td></tr>
@@ -177,18 +292,14 @@ if (
   <tr><td style="padding:24px 36px 0;">
     <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 14px;">Pricing Summary</p>
     <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
-      <thead>
-        <tr style="background:#eb2127;">
-          <th style="padding:12px 16px;font-size:13px;font-weight:700;color:#fff;text-align:left;">' . $price_label . '</th>
-          <th style="padding:12px 16px;font-size:13px;font-weight:700;color:#fff;text-align:right;">Monthly Cost</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr style="background:#fff5f5;">
-          <td style="padding:16px;font-size:26px;font-weight:900;color:#eb2127;">' . $price_fmt . '</td>
-          <td style="padding:16px;font-size:26px;font-weight:900;color:#eb2127;text-align:right;">' . $monthly_fmt . '<span style="font-size:13px;font-weight:400;color:#888;">/mo</span></td>
-        </tr>
-      </tbody>
+      <thead><tr style="background:#eb2127;">
+        <th style="padding:12px 16px;font-size:13px;font-weight:700;color:#fff;text-align:left;">' . $price_label . '</th>
+        <th style="padding:12px 16px;font-size:13px;font-weight:700;color:#fff;text-align:right;">Monthly Cost</th>
+      </tr></thead>
+      <tbody><tr style="background:#fff5f5;">
+        <td style="padding:16px;font-size:26px;font-weight:900;color:#eb2127;">' . $price_fmt . '</td>
+        <td style="padding:16px;font-size:26px;font-weight:900;color:#eb2127;text-align:right;">' . $monthly_fmt . '<span style="font-size:13px;font-weight:400;color:#888;">/mo</span></td>
+      </tr></tbody>
     </table>
   </td></tr>
 
@@ -197,8 +308,7 @@ if (
     <p style="font-size:11px;font-weight:700;color:#888;letter-spacing:1.5px;text-transform:uppercase;margin:0 0 10px;">Reported HVAC Issues</p>
     <ul style="margin:0;padding-left:18px;">' .
       implode('', array_map(fn($i) => '<li style="font-size:13px;color:#444;margin-bottom:5px;">' . esc_html($i) . '</li>', $issues ?: ['None selected'])) .
-    '</ul>
-  </td></tr>
+    '</ul></td></tr>
 
   <!-- Description -->
   <tr><td style="padding:20px 36px 0;">
@@ -210,42 +320,69 @@ if (
   <tr><td style="padding:30px 36px;">
     <hr style="border:none;border-top:1px solid #eaeaea;margin:0 0 20px;">
     <p style="font-size:12px;color:#aaa;margin:0;text-align:center;">This is an automated quote summary from Liberty HVAC. A team member will contact you shortly.</p>
-    <p style="font-size:12px;color:#aaa;margin:6px 0 0;text-align:center;">© ' . date('Y') . ' Liberty HVAC — All Rights Reserved</p>
+    <p style="font-size:12px;color:#aaa;margin:6px 0 0;text-align:center;">&copy; ' . date('Y') . ' Liberty HVAC &mdash; All Rights Reserved</p>
   </td></tr>
 
-</table>
-</td></tr>
-</table>
-</body>
-</html>';
+</table></td></tr></table>
+</body></html>';
 
-    $headers = [
-        'Content-Type: text/html; charset=UTF-8',
-        'From: Liberty HVAC <' . $admin_email . '>',
-        'Reply-To: ' . $name . ' <' . $email . '>',
-    ];
+    /* ══════════════════════════════════════════════════════════════════════
+       EMAIL SENDING — single send, one email total
+       -----------------------------------------------------------------------
+       To:  admin (service@lhvac.com)
+       Cc:  customer (from the form's email field)
+       Both parties see each other and receive exactly ONE email each.
+    ══════════════════════════════════════════════════════════════════════ */
 
-    /* attachments */
+    /* ── Shared sender identity ── */
+    $from_name = 'Liberty HVAC';
+    $from_addr = 'noreply@' . $site_domain;   /* same domain as site → passes SPF */
+
+    /* ── Force HTML content-type for the wp_mail call below ── */
+    $rb_set_html_ct = static function () { return 'text/html'; };
+    add_filter( 'wp_mail_content_type', $rb_set_html_ct );
+
+    /* ── PHPMailer hook: align envelope MAIL FROM with header From
+       (mismatch is the #1 cause of spam-folder classification)       ── */
+    $rb_fix_sender = static function ( $phpmailer ) use ( $from_addr ) {
+        $phpmailer->Sender  = $from_addr;   /* SMTP envelope From */
+        $phpmailer->XMailer = ' ';          /* suppress X-Mailer fingerprint */
+    };
+    add_action( 'phpmailer_init', $rb_fix_sender );
+
+    /* ── Collect any uploaded picture attachments ── */
     $attachments = [];
-    if (!empty($_FILES['rebate_pictures']['name'][0])) {
+    if ( ! empty( $_FILES['rebate_pictures']['name'][0] ) ) {
         $upload = wp_upload_dir();
-        foreach ($_FILES['rebate_pictures']['tmp_name'] as $k => $tmp) {
-            if ($_FILES['rebate_pictures']['error'][$k] === UPLOAD_ERR_OK) {
-                $fname = sanitize_file_name($_FILES['rebate_pictures']['name'][$k]);
-                $dest  = trailingslashit($upload['path']) . $fname;
-                if (move_uploaded_file($tmp, $dest)) {
+        foreach ( $_FILES['rebate_pictures']['tmp_name'] as $k => $tmp ) {
+            if ( $_FILES['rebate_pictures']['error'][ $k ] === UPLOAD_ERR_OK ) {
+                $fname = sanitize_file_name( $_FILES['rebate_pictures']['name'][ $k ] );
+                $dest  = trailingslashit( $upload['path'] ) . $fname;
+                if ( move_uploaded_file( $tmp, $dest ) ) {
                     $attachments[] = $dest;
                 }
             }
         }
     }
 
-    /* Send to admin */
-    wp_mail($admin_email, $subject, $html_email, $headers, $attachments);
-    /* Send copy to user */
-    if ($email) {
-        wp_mail($email, 'Your Liberty HVAC Rebate Quote', $html_email, $headers);
+    /* ── Build headers: To = admin, Cc = customer, Reply-To = customer ── */
+    $headers = [
+        'From: '     . $from_name . ' <' . $from_addr . '>',
+        'Reply-To: ' . $name . ' <' . $email . '>',
+    ];
+    if ( $email && is_email( $email ) ) {
+        $headers[] = 'Cc: ' . $name . ' <' . $email . '>';
     }
+
+    /* ── Single send — admin gets it as To:, customer gets it as Cc: ── */
+    $sent = wp_mail( $to_email, $subject, $html_email, $headers, $attachments );
+    if ( ! $sent ) {
+        error_log( '[Liberty HVAC Rebates] wp_mail FAILED — To: ' . $to_email . ' | Cc: ' . $email );
+    }
+
+    /* ── Clean up hooks immediately so other WP emails are unaffected ── */
+    remove_filter( 'wp_mail_content_type', $rb_set_html_ct );
+    remove_action( 'phpmailer_init',       $rb_fix_sender );
 
     $form_sent = true;
 }
@@ -254,363 +391,140 @@ if (
 /* ═══════════════════════════════════════════════
    BASE RESET (scoped)
    ═══════════════════════════════════════════════ */
-.rb-wrap *, .rb-wrap *::before, .rb-wrap *::after {
-    box-sizing: border-box;
-}
-.rb-wrap {
-    font-family: 'Roboto', sans-serif;
-    color: #222;
-    line-height: 1.5;
-}
+.rb-wrap *, .rb-wrap *::before, .rb-wrap *::after { box-sizing: border-box; }
+.rb-wrap { font-family: 'Roboto', sans-serif; color: #222; line-height: 1.5; }
 
 /* ═══════════════════════════════════════════════
    HERO BANNER
    ═══════════════════════════════════════════════ */
 .rb-hero {
     position: relative;
-    background: url('https://libertyhvac.pro/wp-content/uploads/2026/06/slider-banner-scaled.png')
+    background: url('https://libertyhvac.pro/wp-content/uploads/2026/06/slider-banner-scaled-1.png')
                 center top / cover no-repeat;
     padding: 56px 24px 48px;
     text-align: center;
 }
-.rb-hero::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-}
-.rb-hero__inner {
-    position: relative;
-    z-index: 2;
-    max-width: 700px;
-    margin: 0 auto;
-}
-.rb-hero h1 {
-    font-size: 30px;
-    font-weight: 900;
-    color: #fff;
-    line-height: 1.25;
-    margin: 0 0 12px;
-    letter-spacing: .2px;
-}
-.rb-hero p {
-    font-size: 14px;
-    color: rgba(255,255,255,.88);
-    font-weight: 400;
-    margin: 0;
-    line-height: 1.65;
-}
+.rb-hero::after { content: ''; position: absolute; inset: 0; }
+.rb-hero__inner { position: relative; z-index: 2; max-width: 700px; margin: 0 auto; }
+.rb-hero h1 { font-size: 30px; font-weight: 900; color: #fff; line-height: 1.25; margin: 0 0 12px; letter-spacing: .2px; }
+.rb-hero p  { font-size: 14px; color: rgba(255,255,255,.88); font-weight: 400; margin: 0; line-height: 1.65; }
 
 /* ═══════════════════════════════════════════════
    FORM WRAPPER
    ═══════════════════════════════════════════════ */
-.rb-form-wrap {
-    max-width: 600px;
-    margin: 0 auto;
-    padding: 36px 24px 0;
-}
+.rb-form-wrap { max-width: 600px; margin: 0 auto; padding: 36px 24px 0; }
 
-/* ── Field groups ── */
-.rb-group {
-    margin-bottom: 16px;
-}
-.rb-label {
-    display: block;
-    font-size: 13.5px;
-    font-weight: 700;
-    color: #111;
-    margin-bottom: 5px;
-}
+.rb-group { margin-bottom: 16px; }
+.rb-label { display: block; font-size: 13.5px; font-weight: 700; color: #111; margin-bottom: 5px; }
 .rb-input,
 .rb-textarea {
-    display: block;
-    width: 100%;
-    padding: 9px 11px;
-    background: #e4e4e4;
-    border: none;
-    border-radius: 0;
-    font-size: 13.5px;
-    font-family: inherit;
-    color: #333;
-    outline: none;
-    appearance: none;
-    -webkit-appearance: none;
+    display: block; width: 100%; padding: 9px 11px;
+    background: #e4e4e4; border: none; border-radius: 0;
+    font-size: 13.5px; font-family: inherit; color: #333;
+    outline: none; appearance: none; -webkit-appearance: none;
 }
-.rb-input::placeholder,
-.rb-textarea::placeholder {
-    color: #aaa;
-    font-size: 13px;
-}
-.rb-textarea {
-    z-index: 1;
-    position: relative;
-    height: 112px;
-    resize: vertical;
-}
+.rb-input::placeholder, .rb-textarea::placeholder { color: #aaa; font-size: 13px; }
+.rb-textarea { z-index: 1; position: relative; height: 112px; resize: vertical; }
 
 /* ── Two-col row ── */
-.rb-row-2 {
-    display: flex;
-    gap: 14px;
-}
-.rb-row-2 .rb-group {
-    flex: 1;
-    min-width: 0;
-}
+.rb-row-2 { display: flex; gap: 14px; }
+.rb-row-2 .rb-group { flex: 1; min-width: 0; }
+
+/* ── Three-col row (City / State / Zip) ── */
+.rb-row-3 { display: flex; gap: 14px; }
+.rb-row-3 .rb-group { min-width: 0; }
+.rb-row-3 .rb-col-city  { flex: 2; }   /* City gets more space */
+.rb-row-3 .rb-col-state { flex: 1; }
+.rb-row-3 .rb-col-zip   { flex: 1; }
 
 /* ── Checkboxes ── */
-.rb-cb-heading {
-    font-size: 14px;
-    font-weight: 700;
-    color: #111;
-    margin-bottom: 10px;
-    display: block;
-}
-.rb-cb-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 9px;
-}
+.rb-cb-heading { font-size: 14px; font-weight: 700; color: #111; margin-bottom: 10px; display: block; }
+.rb-cb-item { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; }
 .rb-cb-item input[type="checkbox"] {
-    width: 17px;
-    height: 17px;
-    border: 1.5px solid #bbb;
-    border-radius: 2px;
-    background: #e8e8e8;
-    appearance: none;
-    -webkit-appearance: none;
-    cursor: pointer;
-    flex-shrink: 0;
-    position: relative;
-    accent-color: #2d358e;
+    width: 17px; height: 17px; border: 3.5px solid #fff; border-radius: 2px;
+    background: #e8e8e8; appearance: none; -webkit-appearance: none;
+    cursor: pointer; flex-shrink: 0; position: relative; accent-color: #2d358e;
 }
-.rb-cb-item input[type="checkbox"] {
-    border: 3.5px solid #fff;
-}
-.rb-cb-item input[type="checkbox"]:checked {
-    background: #2d358e;
-    border-color: #2d358e;
-}
+.rb-cb-item input[type="checkbox"]:checked { background: #2d358e; border-color: #2d358e; }
 .rb-cb-item input[type="checkbox"]:checked::after {
-    content: '';
-    position: absolute;
-    left: 3px; top: 0px;
-    width: 5px; height: 9px;
-    border: 3.5px solid #fff;
-    border-top: none;
-    border-left: none;
-    transform: rotate(45deg);
+    content: ''; position: absolute; left: 3px; top: 0px;
+    width: 5px; height: 9px; border: 3.5px solid #fff;
+    border-top: none; border-left: none; transform: rotate(45deg);
 }
-.rb-cb-item span {
-    font-size: 13.5px;
-    color: #333;
-}
+.rb-cb-item span { font-size: 13.5px; color: #333; }
 
 /* ── Model number section ── */
-.rb-model-tabs {
-    display: flex;
-    gap: 0;
-    margin-bottom: 10px;
-}
+.rb-model-tabs { display: flex; gap: 0; margin-bottom: 10px; }
 .rb-model-tab {
-    flex: 1;
-    padding: 8px 12px;
-    font-size: 12.5px;
-    font-weight: 600;
-    font-family: inherit;
-    cursor: pointer;
-    border: none;
-    border-bottom: 3px solid transparent;
-    background: #e4e4e4;
-    color: #666;
-    transition: all .2s;
-    text-align: center;
+    flex: 1; padding: 8px 12px; font-size: 12.5px; font-weight: 600;
+    font-family: inherit; cursor: pointer; border: none;
+    border-bottom: 3px solid transparent; background: #e4e4e4;
+    color: #666; transition: all .2s; text-align: center;
 }
-.rb-model-tab.rb-tab-active {
-    background: #2d358e;
-    color: #fff;
-    border-bottom-color: #eb2127;
-}
+.rb-model-tab.rb-tab-active { background: #2d358e; color: #fff; border-bottom-color: #eb2127; }
 .rb-model-panel { display: none; }
 .rb-model-panel.rb-panel-active { display: block; }
 
-/* Model image upload */
 .rb-model-img-zone {
-    position: relative;
-    background: #efefef;
-    border: 1.5px dashed #c0c0c0;
-    padding: 28px 20px 22px;
-    text-align: center;
-    cursor: pointer;
+    position: relative; background: #efefef; border: 1.5px dashed #c0c0c0;
+    padding: 28px 20px 22px; text-align: center; cursor: pointer;
 }
 .rb-model-img-zone input[type="file"] {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
-    width: 100%;
-    height: 100%;
+    position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%;
 }
-.rb-model-img-zone .rb-upload-text { font-size:14px; font-weight:600; color:#888; margin:0 0 3px; }
-.rb-model-img-zone .rb-upload-sub  { font-size:12px; color:#aaa; margin:0; }
+.rb-model-img-zone .rb-upload-text { font-size: 14px; font-weight: 600; color: #888; margin: 0 0 3px; }
+.rb-model-img-zone .rb-upload-sub  { font-size: 12px; color: #aaa; margin: 0; }
 
-/* Detecting status */
-.rb-detect-status {
-    margin-top: 8px;
-    font-size: 13px;
-    color: #2d358e;
-    font-weight: 600;
-    min-height: 20px;
-}
-.rb-detect-status.rb-error { color: #eb2127; }
+.rb-detect-status { margin-top: 8px; font-size: 13px; color: #2d358e; font-weight: 600; min-height: 20px; }
+.rb-detect-status.rb-error   { color: #eb2127; }
 .rb-detect-status.rb-success { color: #1a8a3c; }
 
 /* ── Select dropdown ── */
 .rb-select {
     cursor: pointer;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath fill='%23666' d='M6 8L0 0h12z'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 12px center;
-    padding-right: 34px;
+    background-repeat: no-repeat; background-position: right 12px center; padding-right: 34px;
 }
 .rb-select option { font-size: 13.5px; }
-.rb-select.rb-auto-filled {
-    background-color: #d4f0dd;
-    color: #1a5c2a;
-    font-weight: 700;
-}
-
-/* Tons auto-fill visual hint (editable) */
-#rb_model_tons.rb-auto-filled {
-    background: #d4f0dd;
-    color: #1a5c2a;
-    font-weight: 700;
-}
-#rb_model_tons:focus {
-    background: #e4e4e4 !important;
-    color: #333 !important;
-    font-weight: 400;
-}
+.rb-select.rb-auto-filled { background-color: #d4f0dd; color: #1a5c2a; font-weight: 700; }
+#rb_model_tons.rb-auto-filled { background: #d4f0dd; color: #1a5c2a; font-weight: 700; }
+#rb_model_tons:focus { background: #e4e4e4 !important; color: #333 !important; font-weight: 400; }
 
 /* ── Upload zone ── */
-.rb-upload-label {
-    display: block;
-    font-size: 13.5px;
-    font-weight: 700;
-    color: #111;
-    margin-bottom: 6px;
-}
+.rb-upload-label { display: block; font-size: 13.5px; font-weight: 700; color: #111; margin-bottom: 6px; }
 .rb-upload-zone {
-    position: relative;
-    background: #efefef;
-    border: 1.5px dashed #c0c0c0;
-    padding: 36px 20px 30px;
-    text-align: center;
-    cursor: pointer;
-    margin-bottom: 0;
+    position: relative; background: #efefef; border: 1.5px dashed #c0c0c0;
+    padding: 36px 20px 30px; text-align: center; cursor: pointer; margin-bottom: 0;
 }
 .rb-upload-zone input[type="file"] {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
-    width: 100%;
-    height: 100%;
+    position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%;
 }
-.rb-upload-zone .rb-cloud-icon {
-    width: 52px;
-    height: 52px;
-    display: block;
-    margin: 0 auto 10px;
-}
-.rb-upload-zone .rb-upload-text {
-    font-size: 14px;
-    font-weight: 600;
-    color: #888;
-    margin: 0 0 3px;
-}
-.rb-upload-zone .rb-upload-sub {
-    font-size: 12px;
-    color: #aaa;
-    margin: 0;
-}
-.rb-file-names {
-    font-size: 12px;
-    color: #555;
-    margin-top: 6px;
-    word-break: break-all;
-}
+.rb-upload-zone .rb-cloud-icon { width: 52px; height: 52px; display: block; margin: 0 auto 10px; }
+.rb-upload-zone .rb-upload-text { font-size: 14px; font-weight: 600; color: #888; margin: 0 0 3px; }
+.rb-upload-zone .rb-upload-sub  { font-size: 12px; color: #aaa; margin: 0; }
+.rb-file-names { font-size: 12px; color: #555; margin-top: 6px; word-break: break-all; }
 
 /* ═══════════════════════════════════════════════
    BLUE BAND
    ═══════════════════════════════════════════════ */
-.rb-blue-band {
-    background: #2d358e;
-    height: 48px;
-    margin-top: -45px;
-    width: 100%;
-}
+.rb-blue-band { background: #2d358e; height: 48px; width: 100%; }
 
 /* ═══════════════════════════════════════════════
    ELIGIBILITY SECTION
    ═══════════════════════════════════════════════ */
-.rb-eligibility {
-    background: #2d358e;
-    padding: 8px 24px 36px;
-    text-align: center;
-}
-.rb-eligibility h2 {
-    font-size: 28px;
-    font-weight: 900;
-    color: #fff;
-    margin: 0 0 6px;
-    letter-spacing: .2px;
-}
-.rb-eligibility p {
-    font-size: 14px;
-    color: rgba(255,255,255,.80);
-    margin: 0;
-    font-weight: 400;
-}
+.rb-eligibility { background: #2d358e; padding: 8px 24px 36px; text-align: center; }
+.rb-eligibility h2 { font-size: 28px; font-weight: 900; color: #fff; margin: 0 0 6px; letter-spacing: .2px; }
+.rb-eligibility p  { font-size: 14px; color: rgba(255,255,255,.80); margin: 0; font-weight: 400; }
 
 /* ═══════════════════════════════════════════════
    INCOME TABLE
    ═══════════════════════════════════════════════ */
-.rb-table-outer {
-    max-width: 600px;
-    margin: 0 auto;
-    padding: 30px 24px 0;
-}
-.rb-table {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
-}
-.rb-table thead th {
-    padding: 13px 16px;
-    font-size: 14.5px;
-    font-weight: 700;
-    color: #fff;
-    text-align: center;
-    font-family: inherit;
-}
-.rb-table thead th:first-child {
-    background: #2d358e;
-    width: 36%;
-}
-.rb-table thead th:last-child {
-    background: #eb2127;
-    width: 64%;
-}
-.rb-table tbody td {
-    padding: 13px 16px;
-    font-size: 16px;
-    font-weight: 700;
-    text-align: center;
-    color: #222;
-    font-family: inherit;
-    border: 1px solid #fff;
-}
+.rb-table-outer { max-width: 600px; margin: 0 auto; padding: 30px 24px 0; }
+.rb-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.rb-table thead th { padding: 13px 16px; font-size: 14.5px; font-weight: 700; color: #fff; text-align: center; font-family: inherit; }
+.rb-table thead th:first-child { background: #2d358e; width: 36%; }
+.rb-table thead th:last-child  { background: #eb2127; width: 64%; }
+.rb-table tbody td { padding: 13px 16px; font-size: 16px; font-weight: 700; text-align: center; color: #222; font-family: inherit; border: 1px solid #fff; }
 .rb-table tbody tr:nth-child(odd)  td:first-child { background: #c8d3df; }
 .rb-table tbody tr:nth-child(even) td:first-child { background: #d6dfe9; }
 .rb-table tbody tr:nth-child(odd)  td:last-child  { background: #d6dfe9; }
@@ -619,69 +533,25 @@ if (
 /* ═══════════════════════════════════════════════
    QUALIFY BUTTONS
    ═══════════════════════════════════════════════ */
-.rb-qualify-wrap {
-    max-width: 600px;
-    margin: 22px auto 0;
-    padding: 0 24px;
-    display: flex;
-    gap: 0;
-}
+.rb-qualify-wrap { max-width: 600px; margin: 22px auto 0; padding: 0 24px; display: flex; gap: 0; }
 .rb-qualify-btn {
-    flex: 1;
-    padding: 12px 10px;
-    font-size: 14px;
-    font-weight: 600;
-    font-family: inherit;
-    cursor: pointer;
-    background: #fff;
-    border-radius: 0;
-    transition: background .25s, color .25s;
-    text-align: center;
-    letter-spacing: .2px;
+    flex: 1; padding: 12px 10px; font-size: 14px; font-weight: 600; font-family: inherit;
+    cursor: pointer; background: #fff; border-radius: 0;
+    transition: background .25s, color .25s; text-align: center; letter-spacing: .2px;
 }
-.rb-qualify-btn--yes {
-    border: 2px solid #eb2127;
-    color: #eb2127;
-}
-.rb-qualify-btn--yes.rb-active,
-.rb-qualify-btn--yes:hover {
-    background: #eb2127;
-    color: #fff;
-}
-.rb-qualify-btn--no {
-    border: 2px solid #ccc;
-    border-left: none;
-    color: #555;
-}
-.rb-qualify-btn--no.rb-active,
-.rb-qualify-btn--no:hover {
-    background: #ccc;
-    color: #333;
-}
+.rb-qualify-btn--yes { border: 2px solid #eb2127; color: #eb2127; }
+.rb-qualify-btn--yes.rb-active, .rb-qualify-btn--yes:hover { background: #eb2127; color: #fff; }
+.rb-qualify-btn--no  { border: 2px solid #ccc; border-left: none; color: #555; }
+.rb-qualify-btn--no.rb-active, .rb-qualify-btn--no:hover { background: #ccc; color: #333; }
 
 /* ═══════════════════════════════════════════════
    SUBMIT BUTTON
    ═══════════════════════════════════════════════ */
-.rb-submit-wrap {
-    max-width: 600px;
-    margin: 22px auto 44px;
-    padding: 0 24px;
-    text-align: center;
-}
+.rb-submit-wrap { max-width: 600px; margin: 22px auto 44px; padding: 0 24px; text-align: center; }
 .rb-submit-btn {
-    display: inline-block;
-    background: #eb2127;
-    color: #fff;
-    border: none;
-    padding: 13px 0;
-    width: 220px;
-    font-size: 13.5px;
-    font-weight: 700;
-    font-family: inherit;
-    letter-spacing: 1.2px;
-    text-transform: uppercase;
-    cursor: pointer;
-    border-radius: 0;
+    display: inline-block; background: #eb2127; color: #fff; border: none;
+    padding: 13px 0; width: 220px; font-size: 13.5px; font-weight: 700; font-family: inherit;
+    letter-spacing: 1.2px; text-transform: uppercase; cursor: pointer; border-radius: 0;
     transition: background .25s;
 }
 .rb-submit-btn:hover { background: #c41a1f; }
@@ -689,113 +559,44 @@ if (
 /* ═══════════════════════════════════════════════
    NJ NATURAL GAS SECTION
    ═══════════════════════════════════════════════ */
-.rb-njgas {
-    background: #2d358e;
-    padding: 38px 24px 42px;
-    text-align: center;
-}
-.rb-njgas h3 {
-    font-size: 24px;
-    font-weight: 700;
-    color: #fff;
-    margin: 0 0 5px;
-}
-.rb-njgas p {
-    font-size: 14px;
-    color: rgba(255,255,255,.78);
-    margin: 0 0 22px;
-    font-weight: 400;
-}
+.rb-njgas { background: #2d358e; padding: 38px 24px 42px; text-align: center; }
+.rb-njgas h3 { font-size: 24px; font-weight: 700; color: #fff; margin: 0 0 5px; }
+.rb-njgas p  { font-size: 14px; color: rgba(255,255,255,.78); margin: 0 0 22px; font-weight: 400; }
 .rb-njgas-btn {
-    display: inline-block;
-    background: #eb2127;
-    color: #fff;
-    padding: 13px 32px;
-    font-size: 13px;
-    font-weight: 700;
-    letter-spacing: 1.2px;
-    text-decoration: none;
-    text-transform: uppercase;
-    font-family: inherit;
-    border-radius: 0;
-    transition: background .25s;
+    display: inline-block; background: #eb2127; color: #fff;
+    padding: 13px 32px; font-size: 13px; font-weight: 700;
+    letter-spacing: 1.2px; text-decoration: none; text-transform: uppercase;
+    font-family: inherit; border-radius: 0; transition: background .25s;
 }
-.rb-njgas-btn:hover {
-    background: #c41a1f;
-    color: #fff;
-    text-decoration: none;
-}
+.rb-njgas-btn:hover { background: #c41a1f; color: #fff; text-decoration: none; }
 
 /* ═══════════════════════════════════════════════
    SUCCESS POPUP
    ═══════════════════════════════════════════════ */
 .rb-overlay {
-    display: none;
-    position: fixed;
-    inset: 0;
-    background: rgba(0,0,0,.6);
-    z-index: 999999;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
+    display: none; position: fixed; inset: 0;
+    background: rgba(0,0,0,.6); z-index: 999999;
+    align-items: center; justify-content: center; padding: 20px;
 }
 .rb-overlay.rb-show { display: flex; }
 .rb-popup {
-    background: #fff;
-    max-width: 440px;
-    width: 100%;
-    padding: 46px 36px 40px;
-    text-align: center;
-    border-top: 6px solid #2d358e;
-    animation: rbPop .3s ease;
-    position: relative;
+    background: #fff; max-width: 440px; width: 100%;
+    padding: 46px 36px 40px; text-align: center;
+    border-top: 6px solid #2d358e; animation: rbPop .3s ease; position: relative;
 }
-@keyframes rbPop {
-    from { transform: scale(.84); opacity: 0; }
-    to   { transform: scale(1);   opacity: 1; }
-}
+@keyframes rbPop { from { transform: scale(.84); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 .rb-popup__icon {
-    width: 60px; height: 60px;
-    background: #2d358e;
-    border-radius: 50%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin: 0 auto 18px;
+    width: 60px; height: 60px; background: #2d358e; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center; margin: 0 auto 18px;
 }
-.rb-popup__icon svg {
-    width: 28px; height: 28px;
-    stroke: #fff;
-    stroke-width: 3;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-    fill: none;
-}
-.rb-popup h3 {
-    font-size: 21px;
-    font-weight: 900;
-    color: #2d358e;
-    margin: 0 0 10px;
-}
-.rb-popup p {
-    font-size: 14.5px;
-    color: #555;
-    line-height: 1.65;
-    margin: 0 0 24px;
-}
+.rb-popup__icon svg { width: 28px; height: 28px; stroke: #fff; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; fill: none; }
+.rb-popup h3 { font-size: 21px; font-weight: 900; color: #2d358e; margin: 0 0 10px; }
+.rb-popup p  { font-size: 14.5px; color: #555; line-height: 1.65; margin: 0 0 24px; }
 .rb-popup__close {
-    background: #eb2127;
-    color: #fff;
-    border: none;
-    padding: 12px 38px;
-    font-size: 13.5px;
-    font-weight: 700;
-    letter-spacing: .8px;
-    text-transform: uppercase;
-    cursor: pointer;
-    font-family: inherit;
-    border-radius: 0;
-    transition: background .25s;
+    background: #eb2127; color: #fff; border: none;
+    padding: 12px 38px; font-size: 13.5px; font-weight: 700;
+    letter-spacing: .8px; text-transform: uppercase; cursor: pointer;
+    font-family: inherit; border-radius: 0; transition: background .25s;
 }
 .rb-popup__close:hover { background: #c41a1f; }
 
@@ -803,74 +604,23 @@ if (
    VALIDATION STYLES
    ═══════════════════════════════════════════════ */
 .rb-input.rb-field-error,
-.rb-textarea.rb-field-error {
-    border: 2px solid #eb2127 !important;
-    background: #fff0f0 !important;
-    outline: none;
-}
-.rb-field-error-msg {
-    display: none;
-    color: #eb2127;
-    font-size: 12px;
-    font-weight: 600;
-    margin-top: 4px;
-}
+.rb-textarea.rb-field-error { border: 2px solid #eb2127 !important; background: #fff0f0 !important; outline: none; }
+.rb-field-error-msg { display: none; color: #eb2127; font-size: 12px; font-weight: 600; margin-top: 4px; }
 .rb-field-error-msg.rb-show { display: block; }
+.rb-model-img-zone.rb-field-error { border-color: #eb2127 !important; background: #fff0f0 !important; }
 
-/* Model panel error highlight */
-.rb-model-img-zone.rb-field-error {
-    border-color: #eb2127 !important;
-    background: #fff0f0 !important;
-}
-
-/* Qualify buttons error state */
-.rb-qualify-error-msg {
-    display: none;
-    text-align: center;
-    color: #eb2127;
-    font-size: 12.5px;
-    font-weight: 600;
-    margin-top: 8px;
-    padding: 0 24px;
-}
+.rb-qualify-error-msg { display: none; text-align: center; color: #eb2127; font-size: 12.5px; font-weight: 600; margin-top: 8px; padding: 0 24px; }
 .rb-qualify-error-msg.rb-show { display: block; }
 .rb-qualify-wrap.rb-qualify-group-error .rb-qualify-btn--yes,
 .rb-qualify-wrap.rb-qualify-group-error .rb-qualify-btn--no {
-    border-color: #eb2127 !important;
-    color: #eb2127 !important;
-    animation: rbShake .35s ease;
+    border-color: #eb2127 !important; color: #eb2127 !important; animation: rbShake .35s ease;
 }
-@keyframes rbShake {
-    0%,100% { transform: translateX(0); }
-    20%      { transform: translateX(-5px); }
-    60%      { transform: translateX(5px); }
-}
+@keyframes rbShake { 0%,100% { transform: translateX(0); } 20% { transform: translateX(-5px); } 60% { transform: translateX(5px); } }
 
-/* Summary error banner */
-.rb-error-banner {
-    display: none;
-    max-width: 600px;
-    margin: 14px auto 0;
-    padding: 12px 18px;
-    background: #fff0f0;
-    border-left: 4px solid #eb2127;
-    font-size: 13px;
-    font-weight: 600;
-    color: #c00;
-}
+.rb-error-banner { display: none; max-width: 600px; margin: 14px auto 0; padding: 12px 18px; background: #fff0f0; border-left: 4px solid #eb2127; font-size: 13px; font-weight: 600; color: #c00; }
 .rb-error-banner.rb-show { display: block; }
 
-/* spinner */
-.rb-spinner {
-    display: inline-block;
-    width: 14px; height: 14px;
-    border: 2px solid #c0c8e8;
-    border-top-color: #2d358e;
-    border-radius: 50%;
-    animation: rbSpin .7s linear infinite;
-    vertical-align: middle;
-    margin-right: 6px;
-}
+.rb-spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #c0c8e8; border-top-color: #2d358e; border-radius: 50%; animation: rbSpin .7s linear infinite; vertical-align: middle; margin-right: 6px; }
 @keyframes rbSpin { to { transform: rotate(360deg); } }
 
 /* ═══════════════════════════════════════════════
@@ -885,6 +635,7 @@ if (
     .rb-hero h1 { font-size: 21px; }
     .rb-form-wrap { padding: 28px 16px 0; }
     .rb-row-2 { flex-direction: column; gap: 0; }
+    .rb-row-3 { flex-direction: column; gap: 0; }  /* stack on mobile */
     .rb-table-outer { padding: 22px 16px 0; }
     .rb-qualify-wrap { padding: 0 16px; flex-direction: column; gap: 10px; }
     .rb-qualify-btn--no { border-left: 2px solid #ccc; }
@@ -898,21 +649,10 @@ if (
 @media (max-width: 380px) {
     .rb-hero h1 { font-size: 18px; }
     .rb-njgas-btn { padding: 12px 20px; font-size: 12px; }
-    .rb-hero__inner {
-        min-height: 300px;
-        display: grid;
-        justify-content: center;
-        align-content: end;
-    }
+    .rb-hero__inner { min-height: 300px; display: grid; justify-content: center; align-content: end; }
 }
 @media screen and (min-width: 400px) {
-    .rb-hero__inner {
-        min-height: 450px;
-        position: relative;
-        display: grid;
-        justify-content: center;
-        align-content: center;
-    }
+    .rb-hero__inner { min-height: 450px; position: relative; display: grid; justify-content: center; align-content: center; }
 }
 </style>
 
@@ -930,7 +670,7 @@ if (
     <form id="rb-form" method="post" enctype="multipart/form-data" novalidate>
         <?php wp_nonce_field('rebates_form_nonce', 'rebates_nonce'); ?>
         <input type="hidden" name="rb_action" value="rebates_form_submit">
-        <input type="hidden" name="qualify" id="rb-qualify-val" value="">
+        <input type="hidden" name="qualify"   id="rb-qualify-val" value="">
 
         <div class="rb-form-wrap">
 
@@ -958,15 +698,36 @@ if (
             <!-- Address -->
             <div class="rb-group">
                 <label class="rb-label" for="rb_address">Address*</label>
-                <input class="rb-input" type="text" id="rb_address" name="rebate_address" required>
+                <input class="rb-input" type="text" id="rb_address" name="rebate_address"
+                       placeholder="Street address" required>
                 <span class="rb-field-error-msg" id="err-address">Please enter your address.</span>
+            </div>
+
+            <!-- City / State / Zip -->
+            <div class="rb-row-3">
+                <div class="rb-group rb-col-city">
+                    <label class="rb-label" for="rb_city">City*</label>
+                    <input class="rb-input" type="text" id="rb_city" name="rebate_city" required>
+                    <span class="rb-field-error-msg" id="err-city">Please enter your city.</span>
+                </div>
+                <div class="rb-group rb-col-state">
+                    <label class="rb-label" for="rb_state">State*</label>
+                    <input class="rb-input" type="text" id="rb_state" name="rebate_state"
+                           placeholder="e.g. NJ" maxlength="2" required>
+                    <span class="rb-field-error-msg" id="err-state">Required.</span>
+                </div>
+                <div class="rb-group rb-col-zip">
+                    <label class="rb-label" for="rb_zip">Zip*</label>
+                    <input class="rb-input" type="text" id="rb_zip" name="rebate_zip"
+                           placeholder="00000" maxlength="10" required>
+                    <span class="rb-field-error-msg" id="err-zip">Required.</span>
+                </div>
             </div>
 
             <!-- AC Model Number — dual-input -->
             <div class="rb-group">
                 <label class="rb-label">AC outside unit model number*</label>
 
-                <!-- Tab switcher -->
                 <div class="rb-model-tabs">
                     <button type="button" class="rb-model-tab rb-tab-active" id="rb-tab-manual">
                         ✏️ &nbsp;Type Model Number
@@ -1086,10 +847,8 @@ if (
 
         <!-- ── QUALIFY BUTTONS ─────────────── -->
         <div class="rb-qualify-wrap" id="rb-qualify-wrap">
-            <button type="button" class="rb-qualify-btn rb-qualify-btn--yes"
-                    id="rb-btn-yes">I Qualify</button>
-            <button type="button" class="rb-qualify-btn rb-qualify-btn--no"
-                    id="rb-btn-no">I do not Qualify</button>
+            <button type="button" class="rb-qualify-btn rb-qualify-btn--yes" id="rb-btn-yes">I Qualify</button>
+            <button type="button" class="rb-qualify-btn rb-qualify-btn--no"  id="rb-btn-no">I do not Qualify</button>
         </div>
         <div class="rb-qualify-error-msg" id="rb-qualify-error">Please select your eligibility (I Qualify / I do not Qualify)</div>
 
@@ -1113,8 +872,7 @@ if (
 </div><!-- /.rb-wrap -->
 
 <!-- ── SUCCESS POPUP ──────────────────────── -->
-<div class="rb-overlay" id="rb-overlay" role="dialog" aria-modal="true"
-     aria-labelledby="rb-popup-title">
+<div class="rb-overlay" id="rb-overlay" role="dialog" aria-modal="true" aria-labelledby="rb-popup-title">
     <div class="rb-popup">
         <div class="rb-popup__icon">
             <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
@@ -1134,7 +892,11 @@ if (
 (function () {
     'use strict';
 
-    /* ─── BTU / Tons lookup table (mirrors PHP) ─── */
+    /* ── WP AJAX config injected by PHP ── */
+    var RB_AJAX_URL   = '<?php echo esc_js(admin_url("admin-ajax.php")); ?>';
+    var RB_NONCE      = '<?php echo esc_js(wp_create_nonce("rb_detect_model_nonce")); ?>';
+
+    /* ─── BTU / Tons lookup table ─── */
     var BTU_MAP = {
         '18': { btuh: 18000, tons: 1.5 },
         '24': { btuh: 24000, tons: 2.0 },
@@ -1148,25 +910,21 @@ if (
     function tonsFromModel(model) {
         if (!model) return null;
         var m;
-        /* Pattern 1: classic Lennox/Carrier/Trane style — letter + 2-digit BTU code + letter/digit */
         m = model.match(/[A-Z](\d{2})[A-Z0-9]/i);
         if (m && BTU_MAP[m[1]]) return BTU_MAP[m[1]];
-        /* Pattern 2: dash-separated segments e.g. 13ACXN036-230 → 036 = 36 = 3 tons */
         m = model.match(/[-_]0?(\d{2,3})[-_]/);
         if (m) {
-            var seg = m[1].replace(/^0+/, ''); /* strip leading zeros */
-            if (seg.length === 3) seg = seg.slice(0, 2); /* 036 → 03 → 36 fallthrough below */
+            var seg = m[1].replace(/^0+/, '');
+            if (seg.length === 3) seg = seg.slice(0, 2);
             if (BTU_MAP[seg]) return BTU_MAP[seg];
         }
-        /* Pattern 3: 3-digit code e.g. 036, 048 → strip leading zero */
         m = model.match(/0(\d{2})/g);
         if (m) {
             for (var i = 0; i < m.length; i++) {
-                var code = m[i].slice(1); /* remove leading 0 */
+                var code = m[i].slice(1);
                 if (BTU_MAP[code]) return BTU_MAP[code];
             }
         }
-        /* Pattern 4: standalone 2-digit BTU code anywhere */
         m = model.match(/(\d{2})/g);
         if (m) {
             for (var j = 0; j < m.length; j++) {
@@ -1180,13 +938,10 @@ if (
         var tonsField = document.getElementById('rb_model_tons');
         if (!tonsField) return;
         if (info) {
-            /* Match against select option values: 1.5, 2, 2.5, 3, 3.5, 4, 5 */
             var tonsStr = String(info.tons);
-            /* Convert e.g. 2.0 → "2" to match option value */
             if (tonsStr.endsWith('.0')) tonsStr = tonsStr.slice(0, -2);
             tonsField.value = tonsStr;
             tonsField.classList.add('rb-auto-filled');
-            /* clear any error */
             tonsField.classList.remove('rb-field-error');
             var e = document.getElementById('err-tons');
             if (e) e.classList.remove('rb-show');
@@ -1197,8 +952,8 @@ if (
     }
 
     /* ─── Model number tabs ─── */
-    var tabManual  = document.getElementById('rb-tab-manual');
-    var tabImage   = document.getElementById('rb-tab-image');
+    var tabManual   = document.getElementById('rb-tab-manual');
+    var tabImage    = document.getElementById('rb-tab-image');
     var panelManual = document.getElementById('rb-panel-manual');
     var panelImage  = document.getElementById('rb-panel-image');
     var modelInput  = document.getElementById('rb_model');
@@ -1212,7 +967,7 @@ if (
     }
 
     if (tabManual) tabManual.addEventListener('click', function () { showTab('manual'); });
-    if (tabImage)  tabImage.addEventListener('click',  function () { showTab('image'); });
+    if (tabImage)  tabImage.addEventListener('click',  function () { showTab('image');  });
 
     /* ─── Manual model → auto-fill tons ─── */
     if (modelInput) {
@@ -1221,15 +976,16 @@ if (
         });
     }
 
-    /* ─── Image upload → Claude API → detect model ─── */
-    var modelImgInput  = document.getElementById('rb_model_image');
-    var detectStatus   = document.getElementById('rb-detect-status');
-
+    /* ─── Detect status helper ─── */
+    var detectStatus = document.getElementById('rb-detect-status');
     function setStatus(msg, type) {
         if (!detectStatus) return;
         detectStatus.className = 'rb-detect-status' + (type ? ' rb-' + type : '');
         detectStatus.innerHTML = msg;
     }
+
+    /* ─── Image → WP AJAX proxy → detect model ─── */
+    var modelImgInput = document.getElementById('rb_model_image');
 
     function toBase64(file) {
         return new Promise(function (resolve, reject) {
@@ -1243,125 +999,52 @@ if (
     async function detectModelFromImage(file) {
         setStatus('<span class="rb-spinner"></span>Reading label…');
         try {
-            var b64 = await toBase64(file);
+            var b64       = await toBase64(file);
             var mediaType = file.type || 'image/jpeg';
 
-            /* ── Step 1: Extract any identifier from the label image ── */
-            var step1 = await fetch('https://api.anthropic.com/v1/messages', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    model: 'claude-sonnet-4-6',
-                    max_tokens: 300,
-                    messages: [{
-                        role: 'user',
-                        content: [
-                            {
-                                type: 'image',
-                                source: { type: 'base64', media_type: mediaType, data: b64 }
-                            },
-                            {
-                                type: 'text',
-                                text: 'This is an AC / HVAC unit label. Find and extract identifiers in this priority order:\n1. Model No / Model Number / Model\n2. Serial No / Serial Number\n3. Style No / Style Number\n4. Any other product identifier code visible on the label.\n\nAC model numbers can be in ANY format — alphanumeric strings of varying length and pattern (e.g. CA9030UKA2, 4TTR3036L1000AA, RA1436AJ1NA, 13ACXN036-230, GSX160361, etc.).\n\nRespond ONLY with a valid JSON object, no markdown, no extra text:\n{"identifier_type": "Model No", "value": "EXTRACTED_VALUE", "brand": "BRAND_IF_VISIBLE"}\n\nIf nothing is found respond: {"identifier_type": null, "value": null, "brand": null}'
-                            }
-                        ]
-                    }]
-                })
-            });
+            /* POST to WP admin-ajax — the PHP handler calls Claude server-side */
+            var fd = new FormData();
+            fd.append('action',     'rb_detect_model');
+            fd.append('nonce',      RB_NONCE);
+            fd.append('image_b64',  b64);
+            fd.append('media_type', mediaType);
 
-            var d1 = await step1.json();
-            var rawText = '';
-            if (d1 && d1.content && d1.content[0] && d1.content[0].text) {
-                rawText = d1.content[0].text.trim();
-            }
+            var resp = await fetch(RB_AJAX_URL, { method: 'POST', body: fd });
+            var data = await resp.json();
 
-            /* Parse JSON, stripping any accidental backtick fences */
-            var parsed = null;
-            try {
-                var clean = rawText.replace(/```[a-z]*|```/gi, '').trim();
-                parsed = JSON.parse(clean);
-            } catch(pe) {
-                /* If JSON parse failed, the extraction itself failed */
-            }
-
-            if (!parsed || !parsed.value || parsed.value === 'null') {
-                setStatus('Could not read any identifier from the label. Please type the model number manually.', 'error');
+            if (!data.success) {
+                setStatus(data.data.message || 'Detection failed. Please type the model number manually.', 'error');
                 return;
             }
 
-            var identType  = parsed.identifier_type || 'Identifier';
-            var identValue = parsed.value.trim();
-            var brand      = parsed.brand || '';
+            var d          = data.data;
+            var identType  = d.ident_type  || 'Identifier';
+            var identValue = d.ident_value || '';
+            var tons       = d.tons        ? parseFloat(d.tons)  : null;
+            var btuh       = d.btuh        ? parseInt(d.btuh)    : null;
+            var confirmed  = d.model_confirmed || identValue;
 
-            /* Fill the model input immediately so the user can see what was found */
-            if (modelInput) modelInput.value = identValue;
+            /* Fill model field and switch to manual tab */
+            if (modelInput && confirmed && confirmed !== 'null') modelInput.value = confirmed;
             showTab('manual');
 
-            /* First try local BTU lookup */
-            var localInfo = tonsFromModel(identValue);
+            /* Try local lookup first, then use API result */
+            var localInfo = tonsFromModel(confirmed || identValue);
             if (localInfo) {
                 applyTons(localInfo);
-                setStatus('✓ ' + identType + ': <strong>' + identValue + '</strong> — ' + localInfo.tons + ' Tons (' + (localInfo.btuh / 1000) + ',000 BTUh)', 'success');
+                setStatus('✓ ' + identType + ': <strong>' + (confirmed || identValue) + '</strong> — ' +
+                          localInfo.tons + ' Tons (' + (localInfo.btuh / 1000) + ',000 BTUh)', 'success');
                 return;
             }
 
-            /* ── Step 2: Web search to find AC specs / tons ── */
-            setStatus('<span class="rb-spinner"></span>Found <strong>' + identValue + '</strong> — looking up specs…');
-
-            var searchQuery = (brand ? brand + ' ' : '') + identValue + ' air conditioner BTU tons specifications';
-
-            var step2 = await fetch('https://api.anthropic.com/v1/messages', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    model: 'claude-sonnet-4-6',
-                    max_tokens: 400,
-                    tools: [{ type: 'web_search_20250305', name: 'web_search' }],
-                    messages: [{
-                        role: 'user',
-                        content: 'Search for the AC unit with ' + identType + ' "' + identValue + '"' + (brand ? ' brand "' + brand + '"' : '') + '. Find its cooling capacity in BTU and tons. Respond ONLY with valid JSON (no markdown):\n{"tons": 3.0, "btuh": 36000, "model_confirmed": "EXACT_MODEL_STRING"}\nIf not found: {"tons": null, "btuh": null, "model_confirmed": null}'
-                    }]
-                })
-            });
-
-            var d2 = await step2.json();
-            var rawText2 = d2.content
-                ? d2.content.filter(function(b){ return b.type === 'text'; }).map(function(b){ return b.text; }).join('')
-                : '';
-
-            var specs = null;
-            try {
-                var clean2 = rawText2.replace(/```[a-z]*|```/gi, '').trim();
-                /* Extract JSON object if text contains extra prose */
-                var jsonMatch = clean2.match(/\{[\s\S]*\}/);
-                if (jsonMatch) specs = JSON.parse(jsonMatch[0]);
-            } catch(se) { /* ignore */ }
-
-            if (specs && specs.tons) {
-                /* Map found tons to our BTU_MAP */
-                var tonsNum = parseFloat(specs.tons);
-                var btuhNum = specs.btuh ? parseInt(specs.btuh) : Math.round(tonsNum * 12000);
-                var syntheticInfo = { tons: tonsNum, btuh: btuhNum };
-                applyTons(syntheticInfo);
-
-                /* Also update model field with confirmed model string if available */
-                var confirmed = specs.model_confirmed || identValue;
-                if (modelInput && confirmed && confirmed !== 'null') {
-                    modelInput.value = confirmed;
-                }
-
-                setStatus(
-                    '✓ ' + identType + ': <strong>' + (confirmed || identValue) + '</strong> — ' +
-                    tonsNum + ' Tons (' + (btuhNum / 1000).toFixed(0) + ',000 BTUh) via web lookup',
-                    'success'
-                );
+            if (tons) {
+                var btuhFinal = btuh || Math.round(tons * 12000);
+                applyTons({ tons: tons, btuh: btuhFinal });
+                setStatus('✓ ' + identType + ': <strong>' + (confirmed || identValue) + '</strong> — ' +
+                          tons + ' Tons (' + (btuhFinal / 1000).toFixed(0) + ',000 BTUh) via web lookup', 'success');
             } else {
-                /* Web search didn't find specs — still keep identifier in field */
                 applyTons(null);
-                setStatus(
-                    '✓ ' + identType + ' detected: <strong>' + identValue + '</strong> — Tons not found. Please select manually.',
-                    'success'
-                );
+                setStatus('✓ ' + identType + ' detected: <strong>' + (confirmed || identValue) + '</strong> — Tons not found. Please select manually.', 'success');
             }
 
         } catch (err) {
@@ -1372,9 +1055,7 @@ if (
 
     if (modelImgInput) {
         modelImgInput.addEventListener('change', function () {
-            if (this.files && this.files[0]) {
-                detectModelFromImage(this.files[0]);
-            }
+            if (this.files && this.files[0]) detectModelFromImage(this.files[0]);
         });
     }
 
@@ -1389,11 +1070,11 @@ if (
     }
 
     /* ─── Qualify toggle ─── */
-    var btnYes       = document.getElementById('rb-btn-yes');
-    var btnNo        = document.getElementById('rb-btn-no');
-    var qualVal      = document.getElementById('rb-qualify-val');
-    var qualifyWrap  = document.getElementById('rb-qualify-wrap');
-    var qualifyErr   = document.getElementById('rb-qualify-error');
+    var btnYes      = document.getElementById('rb-btn-yes');
+    var btnNo       = document.getElementById('rb-btn-no');
+    var qualVal     = document.getElementById('rb-qualify-val');
+    var qualifyWrap = document.getElementById('rb-qualify-wrap');
+    var qualifyErr  = document.getElementById('rb-qualify-error');
 
     function clearQualifyError() {
         if (qualifyWrap) qualifyWrap.classList.remove('rb-qualify-group-error');
@@ -1424,12 +1105,15 @@ if (
             if (e) e.classList.remove('rb-show');
         });
     }
-    clearFieldError(document.getElementById('rb_name'),       'err-name');
-    clearFieldError(document.getElementById('rb_email'),      'err-email');
-    clearFieldError(document.getElementById('rb_phone'),      'err-phone');
-    clearFieldError(document.getElementById('rb_address'),    'err-address');
-    clearFieldError(document.getElementById('rb_model'),      'err-model');
-    /* Tons is a select — listen on 'change' */
+    clearFieldError(document.getElementById('rb_name'),    'err-name');
+    clearFieldError(document.getElementById('rb_email'),   'err-email');
+    clearFieldError(document.getElementById('rb_phone'),   'err-phone');
+    clearFieldError(document.getElementById('rb_address'), 'err-address');
+    clearFieldError(document.getElementById('rb_city'),    'err-city');
+    clearFieldError(document.getElementById('rb_state'),   'err-state');
+    clearFieldError(document.getElementById('rb_zip'),     'err-zip');
+    clearFieldError(document.getElementById('rb_model'),   'err-model');
+
     var tonsSelect = document.getElementById('rb_model_tons');
     if (tonsSelect) {
         tonsSelect.addEventListener('change', function () {
@@ -1460,38 +1144,44 @@ if (
 
             /* Name */
             var fName = document.getElementById('rb_name');
-            if (!fName || !fName.value.trim()) {
-                showFieldError(fName, 'err-name');
-                valid = false;
-            } else { hideFieldError(fName, 'err-name'); }
+            if (!fName || !fName.value.trim()) { showFieldError(fName, 'err-name'); valid = false; }
+            else hideFieldError(fName, 'err-name');
 
             /* Email */
-            var fEmail = document.getElementById('rb_email');
+            var fEmail  = document.getElementById('rb_email');
             var emailOk = fEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fEmail.value.trim());
-            if (!emailOk) {
-                showFieldError(fEmail, 'err-email');
-                valid = false;
-            } else { hideFieldError(fEmail, 'err-email'); }
+            if (!emailOk) { showFieldError(fEmail, 'err-email'); valid = false; }
+            else hideFieldError(fEmail, 'err-email');
 
             /* Phone */
             var fPhone = document.getElementById('rb_phone');
-            if (!fPhone || !fPhone.value.trim()) {
-                showFieldError(fPhone, 'err-phone');
-                valid = false;
-            } else { hideFieldError(fPhone, 'err-phone'); }
+            if (!fPhone || !fPhone.value.trim()) { showFieldError(fPhone, 'err-phone'); valid = false; }
+            else hideFieldError(fPhone, 'err-phone');
 
             /* Address */
             var fAddr = document.getElementById('rb_address');
-            if (!fAddr || !fAddr.value.trim()) {
-                showFieldError(fAddr, 'err-address');
-                valid = false;
-            } else { hideFieldError(fAddr, 'err-address'); }
+            if (!fAddr || !fAddr.value.trim()) { showFieldError(fAddr, 'err-address'); valid = false; }
+            else hideFieldError(fAddr, 'err-address');
+
+            /* City */
+            var fCity = document.getElementById('rb_city');
+            if (!fCity || !fCity.value.trim()) { showFieldError(fCity, 'err-city'); valid = false; }
+            else hideFieldError(fCity, 'err-city');
+
+            /* State */
+            var fState = document.getElementById('rb_state');
+            if (!fState || !fState.value.trim()) { showFieldError(fState, 'err-state'); valid = false; }
+            else hideFieldError(fState, 'err-state');
+
+            /* Zip */
+            var fZip = document.getElementById('rb_zip');
+            if (!fZip || !fZip.value.trim()) { showFieldError(fZip, 'err-zip'); valid = false; }
+            else hideFieldError(fZip, 'err-zip');
 
             /* Model */
             var fModel = document.getElementById('rb_model');
             if (!fModel || !fModel.value.trim()) {
                 showFieldError(fModel, 'err-model');
-                /* Also highlight image panel zone if that tab is active */
                 var imgZone = document.getElementById('rb-model-img-zone');
                 if (imgZone) imgZone.classList.add('rb-field-error');
                 valid = false;
@@ -1503,12 +1193,10 @@ if (
 
             /* Tons */
             var fTons = document.getElementById('rb_model_tons');
-            if (!fTons || fTons.value === '' || fTons.value === null) {
-                showFieldError(fTons, 'err-tons');
-                valid = false;
-            } else { hideFieldError(fTons, 'err-tons'); }
+            if (!fTons || !fTons.value) { showFieldError(fTons, 'err-tons'); valid = false; }
+            else hideFieldError(fTons, 'err-tons');
 
-            /* Qualify selection */
+            /* Qualify */
             var qualSelected = qualVal && qualVal.value.trim() !== '';
             if (!qualSelected) {
                 if (qualifyWrap) qualifyWrap.classList.add('rb-qualify-group-error');
@@ -1516,15 +1204,11 @@ if (
                 valid = false;
             } else { clearQualifyError(); }
 
-            /* If invalid — block submit, show banner, scroll to first error */
             if (!valid) {
                 e.preventDefault();
                 if (errorBanner) errorBanner.classList.add('rb-show');
-                /* scroll to first red field */
                 var firstErr = rbForm.querySelector('.rb-field-error, .rb-qualify-group-error');
-                if (firstErr) {
-                    firstErr.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                }
+                if (firstErr) firstErr.scrollIntoView({ behavior: 'smooth', block: 'center' });
             } else {
                 if (errorBanner) errorBanner.classList.remove('rb-show');
             }
@@ -1540,19 +1224,12 @@ if (
         window.scrollTo({ top: 0, behavior: 'smooth' });
         if (closeBtn) closeBtn.focus();
     }
-    function closePopup() {
-        overlay.classList.remove('rb-show');
-    }
+    function closePopup() { overlay.classList.remove('rb-show'); }
 
     if (closeBtn) closeBtn.addEventListener('click', closePopup);
-    if (overlay)  overlay.addEventListener('click', function (e) {
-        if (e.target === overlay) closePopup();
-    });
+    if (overlay)  overlay.addEventListener('click', function (e) { if (e.target === overlay) closePopup(); });
     document.addEventListener('keydown', function (e) {
-        if ((e.key === 'Escape' || e.keyCode === 27) &&
-            overlay && overlay.classList.contains('rb-show')) {
-            closePopup();
-        }
+        if ((e.key === 'Escape' || e.keyCode === 27) && overlay && overlay.classList.contains('rb-show')) closePopup();
     });
 
     window.rbShowPopup = openPopup;
